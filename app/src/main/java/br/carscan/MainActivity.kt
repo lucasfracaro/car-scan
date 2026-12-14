@@ -16,6 +16,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.HorizontalScrollView
@@ -48,6 +49,7 @@ class MainActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(16, 16, 16, 16) }
+        root.addView(TextView(this).apply { text = "Car Scan"; textSize = 22f; setTypeface(typeface, Typeface.BOLD) })
         status = TextView(this).apply { text = "Desconectado"; textSize = 16f; setPadding(0, 0, 0, 12) }
         root.addView(status)
 
@@ -66,8 +68,17 @@ class MainActivity : Activity() {
         root.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
         setContentView(root)
 
+        // Android 15+ draws the app edge to edge: without this the status bar covered the first row of buttons.
+        if (Build.VERSION.SDK_INT >= 30) {
+            root.setOnApplyWindowInsetsListener { v, insets ->
+                val b = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                v.setPadding(16 + b.left, 16 + b.top, 16 + b.right, 16 + b.bottom)
+                insets
+            }
+        }
+
         print("Car Scan - leitor OBD2 para ELM327\n\n1. Pareie o ELM327 nas configurações de Bluetooth do Android (senha 1234 ou 0000).\n" +
-            "2. Ligue a chave do carro.\n3. Toque em Conectar.\n")
+            "2. Ligue a chave do carro.\n3. Toque em CONECTAR (primeira fileira de botões).\n")
     }
 
     override fun onDestroy() {
