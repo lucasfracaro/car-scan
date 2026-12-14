@@ -1,0 +1,175 @@
+package br.carscan
+
+/** PIDs padrao OBD2 (modo 01/02), funcoes de falhas e modulos. */
+data class Pid(val name: String, val unit: String, val bytes: Int, val fn: (List<Int>) -> Any)
+
+data class Reading(val name: String, val value: Any, val unit: String)
+
+object Obd {
+    private fun u16(d: List<Int>) = d[0] * 256 + d[1]
+    private fun pct(d: List<Int>) = d[0] * 100.0 / 255
+    private fun trim(d: List<Int>) = d[0] * 100.0 / 128 - 100
+
+    val PIDS: Map<Int, Pid> = buildMap {
+        put(0x04, Pid("Carga do motor", "%", 1, ::pct))
+        put(0x05, Pid("Temp. agua (motor)", "°C", 1) { it[0] - 40 })
+        put(0x06, Pid("Correcao comb. curta", "%", 1, ::trim))
+        put(0x07, Pid("Correcao comb. longa", "%", 1, ::trim))
+        put(0x0A, Pid("Pressao combustivel", "kPa", 1) { it[0] * 3 })
+        put(0x0B, Pid("Pressao coletor (MAP)", "kPa", 1) { it[0] })
+        put(0x0C, Pid("Rotacao", "rpm", 2) { u16(it) / 4.0 })
+        put(0x0D, Pid("Velocidade", "km/h", 1) { it[0] })
+        put(0x0E, Pid("Avanco ignicao", "°", 1) { it[0] / 2.0 - 64 })
+        put(0x0F, Pid("Temp. ar admissao", "°C", 1) { it[0] - 40 })
+        put(0x10, Pid("Fluxo de ar (MAF)", "g/s", 2) { u16(it) / 100.0 })
+        put(0x11, Pid("Borboleta", "%", 1, ::pct))
+        put(0x1F, Pid("Tempo desde partida", "s", 2) { u16(it) })
+        put(0x21, Pid("Distancia luz acesa", "km", 2) { u16(it) })
+        put(0x23, Pid("Pressao flauta", "kPa", 2) { u16(it) * 10 })
+        put(0x2E, Pid("Purga canister", "%", 1, ::pct))
+        put(0x2F, Pid("Nivel combustivel", "%", 1, ::pct))
+        put(0x31, Pid("Km desde apagar codigos", "km", 2) { u16(it) })
+        put(0x33, Pid("Pressao barometrica", "kPa", 1) { it[0] })
+        put(0x3C, Pid("Temp. catalisador", "°C", 2) { u16(it) / 10.0 - 40 })
+        put(0x42, Pid("Tensao da ECU", "V", 2) { u16(it) / 1000.0 })
+        put(0x43, Pid("Carga absoluta", "%", 2) { u16(it) * 100.0 / 255 })
+        put(0x44, Pid("Lambda comandado", "", 2) { u16(it) * 2.0 / 65536 })
+        put(0x45, Pid("Borboleta relativa", "%", 1, ::pct))
+        put(0x46, Pid("Temp. ambiente", "°C", 1) { it[0] - 40 })
+        put(0x47, Pid("Borboleta B", "%", 1, ::pct))
+        put(0x49, Pid("Pedal acelerador D", "%", 1, ::pct))
+        put(0x4A, Pid("Pedal acelerador E", "%", 1, ::pct))
+        put(0x4C, Pid("Borboleta comandada", "%", 1, ::pct))
+        put(0x52, Pid("Etanol no tanque", "%", 1, ::pct))
+        put(0x5C, Pid("Temp. oleo", "°C", 1) { it[0] - 40 })
+        put(0x5E, Pid("Consumo", "L/h", 2) { u16(it) / 20.0 })
+        for ((i, pid) in (0x14..0x1B).withIndex()) {
+            put(pid, Pid("Sonda lambda B${i / 4 + 1}S${i % 4 + 1}", "V", 2) { it[0] / 200.0 })
+        }
+        for ((i, pid) in (0x24..0x2B).withIndex()) {
+            put(pid, Pid("Sonda banda larga ${i + 1}", "V", 4) { u16(it.subList(2, 4)) * 8.0 / 65536 })
+        }
+    }
+
+    private val fuelSys = mapOf(
+        1 to "malha aberta (frio)", 2 to "malha fechada (sonda)", 4 to "malha aberta (carga)",
+        8 to "malha aberta (FALHA)", 16 to "malha fechada (falha sonda)"
+    )
+
+    fun fmt(v: Any): String = when (v) {
+        is Double -> if (v == Math.floor(v) && Math.abs(v) < 1e6) v.toLong().toString() else "%.2f".format(v)
+        else -> v.toString()
+    }
+
+    fun decode(pid: Int, data: List<Int>): Reading? {
+        PIDS[pid]?.let { p -> if (data.size >= p.bytes) return Reading(p.name, p.fn(data.take(p.bytes)), p.unit) }
+        if (pid == 0x03 && data.isNotEmpty()) return Reading("Sistema combustivel", fuelSys[data[0]] ?: "0x%02X".format(data[0]), "")
+        if (pid == 0x01 && data.size >= 4) {
+            val mil = if (data[0] and 0x80 != 0) "ACESA" else "apagada"
+            return Reading("Luz injecao", "$mil, ${data[0] and 0x7F} codigo(s)", "")
+        }
+        return null
+    }
+
+    fun firstEcu(resp: Map<String, List<Int>>, modeByte: Int): List<Int>? =
+        resp.entries.sortedBy { if (it.key == "7E8") "" else it.key }
+            .firstOrNull { it.value.isNotEmpty() && it.value[0] == modeByte }?.value
+
+    fun supportedPids(elm: Elm327, mode: Int = 1): List<Int> {
+        val pids = sortedSetOf<Int>()
+        var base = 0
+        while (true) {
+            val cmd = "%02X%02X".format(mode, base) + if (mode == 2) "00" else ""
+            val data = firstEcu(elm.query(cmd), 0x40 + mode) ?: break
+            val bits = if (mode == 1) data.drop(2).take(4) else data.drop(3).take(4)
+            if (bits.size < 4) break
+            val mask = (bits[0].toLong() shl 24) or (bits[1].toLong() shl 16) or (bits[2].toLong() shl 8) or bits[3].toLong()
+            for (i in 0 until 32) if (mask and (1L shl (31 - i)) != 0L) pids.add(base + i + 1)
+            if ((base + 0x20) !in pids || base >= 0xC0) break
+            base += 0x20
+        }
+        return pids.filter { it % 0x20 != 0 }
+    }
+
+    fun readPid(elm: Elm327, pid: Int, mode: Int = 1): Reading? {
+        val cmd = "%02X%02X".format(mode, pid) + if (mode == 2) "00" else ""
+        val data = firstEcu(elm.query(cmd), 0x40 + mode) ?: return null
+        return decode(pid, if (mode == 1) data.drop(2) else data.drop(3))
+    }
+
+    fun dtcToStr(b1: Int, b2: Int) = "${"PCBU"[b1 shr 6]}${(b1 shr 4) and 3}%X%02X".format(b1 and 0x0F, b2)
+
+    fun readDtcs(elm: Elm327, mode: Int): Map<String, List<String>> {
+        val res = LinkedHashMap<String, List<String>>()
+        for ((ecu, data) in elm.query("%02X".format(mode))) {
+            if (data.isEmpty() || data[0] != 0x40 + mode) continue
+            val body = if (elm.isCan) data.drop(2) else data.drop(1)
+            val codes = mutableListOf<String>()
+            var i = 0
+            while (i + 1 < body.size) {
+                if (body[i] != 0 || body[i + 1] != 0) codes.add(dtcToStr(body[i], body[i + 1]))
+                i += 2
+            }
+            res[ecu] = codes
+        }
+        return res
+    }
+
+    fun readVin(elm: Elm327): String? {
+        val data = firstEcu(elm.query("0902"), 0x49) ?: return null
+        val s = data.drop(3).filter { it in 33..126 }.map { it.toChar() }.joinToString("")
+        return if (s.length >= 17) s.takeLast(17) else s.ifEmpty { null }
+    }
+
+    /** Enderecos CAN de modulos Renault/Dacia: pedido -> (resposta, nome). */
+    val RENAULT_MODULES = linkedMapOf(
+        "7E0" to ("7E8" to "Injecao (motor)"),
+        "7E1" to ("7E9" to "Cambio automatico"),
+        "740" to ("760" to "ABS/ESP"),
+        "742" to ("762" to "Direcao eletrica"),
+        "743" to ("763" to "Painel de instrumentos"),
+        "744" to ("764" to "Ar-condicionado"),
+        "745" to ("765" to "UCH (carroceria/imobilizador)"),
+        "752" to ("772" to "Airbag"),
+        "74D" to ("76D" to "Sensor de estacionamento"),
+    )
+
+    fun moduleAlive(elm: Elm327, tx: String, rx: String): Boolean {
+        elm.send("ATSH$tx"); elm.send("ATCRA$rx")
+        for ((req, ok) in listOf("3E00" to 0x7E, "1081" to 0x50, "10C0" to 0x50)) {
+            for ((_, d) in elm.query(req, 1000)) if (d.isNotEmpty() && (d[0] == ok || d[0] == 0x7F)) return true
+        }
+        return false
+    }
+
+    /** Tenta ler falhas de um modulo via UDS (19) e KWP2000 (17/18). */
+    fun moduleDtcs(elm: Elm327): Pair<String, List<String>>? {
+        for ((req, pos) in listOf("1902FF" to 0x59, "1902AF" to 0x59, "17FF00" to 0x57, "1800FF00" to 0x58)) {
+            for ((_, d) in elm.query(req, 2000)) {
+                if (d.isEmpty() || d[0] != pos) continue
+                val codes = mutableListOf<String>()
+                if (pos == 0x59) {
+                    val b = d.drop(3); var i = 0
+                    while (i + 3 < b.size) { codes.add("${dtcToStr(b[i], b[i + 1])}-%02X (st %02X)".format(b[i + 2], b[i + 3])); i += 4 }
+                } else {
+                    val b = d.drop(2); var i = 0
+                    while (i + 2 < b.size) { codes.add("${dtcToStr(b[i], b[i + 1])} (st %02X)".format(b[i + 2])); i += 3 }
+                }
+                return req to codes
+            }
+        }
+        return null
+    }
+
+    /** Le um DID Renault (servico 22) na injecao. Precisa de ATSH7E0/ATCRA7E8 antes. */
+    fun readRenault(elm: Elm327, did: String): List<Pair<RSig, Double>>? {
+        val d = elm.query("22$did", 1500)[RenaultDuster.RX] ?: return null
+        if (d.size < 4 || d[0] != 0x62 || "%02X%02X".format(d[1], d[2]) != did) return null
+        val payload = d.drop(3)
+        return RenaultDuster.BY_DID[did]?.mapNotNull { sig -> sig.decode(payload)?.let { sig to it } }
+    }
+
+    fun selectRenault(elm: Elm327) { elm.send("ATSH${RenaultDuster.TX}"); elm.send("ATCRA${RenaultDuster.RX}") }
+
+    fun resetHeaders(elm: Elm327) { elm.send("ATAR"); elm.send("ATSH7DF") }
+}
