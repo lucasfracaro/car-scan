@@ -16,9 +16,9 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.Button
-import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -48,18 +48,39 @@ class MainActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(16, 16, 16, 16) }
-        status = TextView(this).apply { text = "Desconectado"; textSize = 16f; setPadding(0, 0, 0, 12) }
+        // Android 15+ desenha por baixo das barras do sistema: afasta o conteudo delas
+        root.setOnApplyWindowInsetsListener { v, insets ->
+            if (Build.VERSION.SDK_INT >= 30) {
+                val b = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                v.setPadding(b.left + 16, b.top + 16, b.right + 16, b.bottom + 16)
+            } else {
+                @Suppress("DEPRECATION")
+                v.setPadding(insets.systemWindowInsetLeft + 16, insets.systemWindowInsetTop + 16,
+                    insets.systemWindowInsetRight + 16, insets.systemWindowInsetBottom + 16)
+            }
+            insets
+        }
+        val title = TextView(this).apply { text = "Car Scan"; textSize = 22f; setTypeface(typeface, Typeface.BOLD) }
+        root.addView(title)
+        status = TextView(this).apply { text = "Desconectado"; textSize = 15f; setPadding(0, 4, 0, 8) }
         root.addView(status)
 
-        fun row(vararg buttons: Pair<String, () -> Unit>): HorizontalScrollView {
+        // botoes em grade (4 por linha), todos visiveis sem rolar
+        fun row(vararg buttons: Pair<String, () -> Unit>): LinearLayout {
             val l = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            for ((label, action) in buttons) l.addView(Button(this).apply { text = label; setOnClickListener { action() } })
-            return HorizontalScrollView(this).apply { addView(l) }
+            for ((label, action) in buttons) {
+                l.addView(Button(this).apply {
+                    text = label; textSize = 12f; isAllCaps = false; setPadding(4, 0, 4, 0)
+                    setOnClickListener { action() }
+                }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            }
+            return l
         }
         root.addView(row("Conectar" to ::pickDevice, "Info" to { job(::info) }, "Falhas" to { job(::dtcs) },
             "Freeze frame" to { job(::freeze) }))
-        root.addView(row("Ao vivo" to { job(::live) }, "Partida" to { job(::crank) }, "Renault" to { job(::renault) }, "Módulos" to { job(::modules) },
-            "PARAR" to { running = false }, "Salvar CSV" to ::saveCsv, "Apagar falhas" to ::confirmClear))
+        root.addView(row("Ao vivo" to { job(::live) }, "Partida" to { job(::crank) }, "Renault" to { job(::renault) },
+            "Módulos" to { job(::modules) }))
+        root.addView(row("PARAR" to { running = false }, "Salvar CSV" to ::saveCsv, "Apagar falhas" to ::confirmClear))
 
         out = TextView(this).apply { typeface = Typeface.MONOSPACE; textSize = 13f; setTextIsSelectable(true) }
         scroll = ScrollView(this).apply { addView(out) }
