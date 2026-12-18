@@ -22,7 +22,11 @@ e instale no celular (permita "instalar apps de fontes desconhecidas").
 | Marcar giro | No modo Partida: toque ao girar a chave e de novo ao soltar (o app pergunta se pegou). Só dentro dessa marcação o app comenta a rotação |
 | Renault | Sinais específicos da injeção do Duster (serviço 22) |
 | Módulos | Procura ABS, airbag, UCH/imobilizador, painel etc. e lê as falhas de cada um |
-| Salvar CSV | Exporta de novo a última gravação (ou uma recuperada) para Downloads/CarScan |
+| Salvar CSV | Lista as gravações guardadas no app e exporta a escolhida (ou todas as não exportadas) para Downloads/CarScan |
+| Varredura completa | Com o carro funcionando: testa todos os sinais do catálogo (até ~1 min). A gravação automática usa essa lista |
+| Testar adaptador | Só comandos de leitura: aponta sinais de ELM327 clone e diz se o adaptador faz o que o app precisa |
+| Automático | Liga/desliga a gravação automática em segundo plano (notificação fixa com "Marcar partida") |
+| Guardar dados | Por quantos dias (3, 7, 15, 30) e até quanto espaço (200 MB a 2 GB) o app guarda as gravações |
 
 ### Gravações
 
@@ -52,6 +56,24 @@ com o código NRC, `BUS_ERROR`, `ADAPTER_ERROR`, `TRANSPORT_ERROR`, `PARSE_ERROR
   como chave desligada (normal); durante uma tentativa vira alerta, e o app confirma com `0100` e reenvia o cabeçalho.
 - Se o Bluetooth cai, o app tenta reconectar até 3 vezes (1 s, 3 s, 10 s) e continua na mesma gravação.
 - O resumo mostra leituras de RPM por segundo e o maior intervalo; abaixo de 2 por segundo, avisa que a resolução é baixa.
+
+### Gravação automática
+
+Escolha o adaptador uma vez em **Conectar** e toque em **Automático**. O app passa a rodar em segundo plano
+(com notificação fixa), tenta achar o ELM327 a cada minuto e, quando a central responde, grava sozinho com o
+perfil da **Varredura completa** (ou o da Preparar partida, ou só rotação e tensão se nenhum existir). A gravação
+continua por 30 minutos com a central em silêncio (parada curta: abastecimento, mercado) e fecha depois disso ou
+quando o adaptador sai do alcance. Cada gravação guarda também as falhas (modos 03/07/0A, sem apagar) no início e
+no fim (`falhas.csv`) e um `resumo.txt`. O limite de dias/espaço é aplicado depois de cada gravação.
+
+Cuidados: o ELM327 fica ligado na tomada OBD e consome a bateria do carro; com o carro parado por dias, tire-o.
+Depois de uma parada longa (mais de 30 min), o app leva até ~5 s para perceber a chave ligada.
+
+### Teste do adaptador
+
+Não existe como provar que um ELM327 é original. O teste aponta sinais claros de clone: versões que a Elm
+Electronics nunca lançou (1.4a, 1.5) e comandos de leitura que a versão informada deveria aceitar (AT@1, AT@2,
+ATPPS, ATIGN, ATRD). Também reconhece chips STN (OBDLink). Nada é gravado no adaptador.
 
 ## Programa para computador
 

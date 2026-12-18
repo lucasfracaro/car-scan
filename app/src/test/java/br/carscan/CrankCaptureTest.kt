@@ -130,14 +130,14 @@ class CrankCaptureTest {
         val base = ecu(850.0)
         val (_, elm) = connectedElm { cmd ->
             if (cmd == "010C") rpmCalls++
-            if (rpmCalls > 10) null else base(cmd)  // ECU silencia; o adaptador (ATRV) continua vivo
+            if (rpmCalls > 10) "NO DATA" else base(cmd)  // ECU silencia; o adaptador (ATRV) continua vivo
         }
         val (s, cap) = capture(elm)
         val report = cap.run(untilRows(s, 14))
         val rows = wideRows(s.dir)
         assertEquals(14, rows.size)
         assertTrue(rows.take(10).all { it["Rotação (rpm)"] == "850" && it["rpm_status"] == "OK" })
-        assertTrue(rows.drop(10).all { it["rpm_status"] == "TIMEOUT" && it["Rotação (rpm)"] == "" })
+        assertTrue(rows.drop(10).all { it["rpm_status"] == "NO_DATA" && it["Rotação (rpm)"] == "" })
         assertTrue(rows.drop(13).all { it["tensao_adaptador_status"] == "OK" })
         assertTrue(events(s).map { it[2] }.toString(), events(s).any { it[2] == "ECU_SILENT" })
         assertTrue(report.complete)
@@ -209,7 +209,7 @@ class CrankCaptureTest {
         val base = ecu(0.0)
         val (_, elm) = connectedElm { cmd ->
             if (cmd == "010C") rpmCalls++
-            if (rpmCalls in 6..15) null else base(cmd)  // chave desligada entre a 6a e a 15a consulta
+            if (rpmCalls in 6..15) "NO DATA" else base(cmd)  // chave desligada entre a 6a e a 15a consulta
         }
         val (s, cap) = capture(elm)
         val report = cap.run(untilRows(s, 25))
@@ -217,10 +217,10 @@ class CrankCaptureTest {
         assertTrue(ev.toString(), "ECU_SILENT" in ev && "ECU_RESPONDING" in ev)
         assertFalse(ev.toString(), "ECU_LOST_DURING_ATTEMPT" in ev)
         val text = report.summary().joinToString("\n")
-        assertTrue(text, text.contains("ciclo de chave") && text.contains("não indica defeito"))
+        assertTrue(text, text.contains("não lê o estado da chave") && text.contains("com a chave desligada isso é esperado"))
         assertFalse(text, text.contains("ATENÇÃO"))
         // durante o silencio so o 010C e o ATRV sao lidos
-        val silentRows = wideRows(s.dir).filter { it["rpm_status"] == "TIMEOUT" }
+        val silentRows = wideRows(s.dir).filter { it["rpm_status"] == "NO_DATA" }
         assertTrue(silentRows.drop(3).all { it["did_2016_0_8_status"] == "NOT_SAMPLED" })
     }
 
@@ -229,7 +229,7 @@ class CrankCaptureTest {
         val base = ecu(0.0)
         val (fake, elm) = connectedElm { cmd ->
             if (cmd == "010C") rpmCalls++
-            if (rpmCalls >= 5 && !cmd.startsWith("AT")) null else base(cmd)
+            if (rpmCalls >= 5 && !cmd.startsWith("AT")) "NO DATA" else base(cmd)
         }
         val (s, cap) = capture(elm)
         val sentBefore = fake.commands.size
@@ -237,11 +237,11 @@ class CrankCaptureTest {
         val ev = events(s)
         assertTrue(ev.map { it[2] }.toString(), ev.any { it[2] == "ECU_LOST_DURING_ATTEMPT" && it[3] == "T1" })
         val probe = ev.single { it[2] == "ECU_PROBE" }
-        assertTrue(probe[4], probe[4].startsWith("0100 TIMEOUT") && probe[4].contains("cabeçalho reenviado OK"))
+        assertTrue(probe[4], probe[4].startsWith("0100 NO_DATA") && probe[4].contains("cabeçalho reenviado OK"))
         val cmds = fake.commands.drop(sentBefore)
         assertTrue(cmds.contains("0100") && cmds.contains("ATSH7E0"))
         val text = report.summary().joinToString("\n")
-        assertTrue(text, text.contains("ATENÇÃO: a ECU parou de responder durante esta tentativa"))
+        assertTrue(text, text.contains("ATENÇÃO: a ECU parou de responder (010C e 0100) durante esta tentativa"))
         assertTrue(text, text.contains("Não conclui defeito da ECU"))
     }
 
@@ -330,6 +330,6 @@ class CrankCaptureTest {
         val (s, cap) = capture(elm, pids = setOf(0x0C, 0x42, 0x05, 0x0F))
         val report = cap.run(untilRows(s, 6))
         assertEquals("12", wideRows(s.dir).sampled("tensao_ecu").first()["Tensão ECU 0142 (V)"])
-        assertTrue(report.summary().joinToString("\n").contains("Tensão mínima informada pela ECU (0142): 12 V"))
+        assertTrue(report.summary().joinToString("\n").contains("Tensão mínima informada pela ECU (0142) em toda a gravação: 12 V"))
     }
 }

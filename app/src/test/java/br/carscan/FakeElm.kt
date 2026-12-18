@@ -10,6 +10,8 @@ import java.io.OutputStream
  */
 class FakeElm(var responder: (String) -> String?) {
     @Volatile var disconnected = false
+    /** Bluetooth "morto" sem erro: aceita bytes, nunca responde (available() fica em 0). */
+    @Volatile var mute = false
     val commands = mutableListOf<String>()
     private val buffer = ArrayDeque<Byte>()
 
@@ -40,13 +42,26 @@ class FakeElm(var responder: (String) -> String?) {
             if (c == '\r') {
                 val cmd = line.toString(); line.clear()
                 synchronized(commands) { commands.add(cmd) }
+                if (mute) return
                 val resp = responder(cmd) ?: return
-                synchronized(buffer) { (resp + "\r\r>").toByteArray(Charsets.US_ASCII).forEach { buffer.addLast(it) } }
+                when {
+                    // "RAW:texto" = bytes sem o prompt (resposta incompleta)
+                    resp.startsWith("RAW:") -> push(resp.removePrefix("RAW:"))
+                    // "DELAY:ms:texto" = resposta que chega atrasada, depois do prazo do app
+                    resp.startsWith("DELAY:") -> {
+                        val ms = resp.split(":")[1].toLong()
+                        val text = resp.substringAfter(":").substringAfter(":")
+                        Thread { Thread.sleep(ms); push(text + "\r\r>") }.start()
+                    }
+                    else -> push(resp + "\r\r>")
+                }
             } else line.append(c)
         }
     }
 
-    fun elm(): Elm327 = Elm327(input, output)
+    private fun push(text: String) = synchronized(buffer) { text.toByteArray(Charsets.US_ASCII).forEach { buffer.addLast(it) } }
+
+    fun elm(): Elm327 = Elm327(input, output, resyncMs = 30)
 
     companion object {
         /** Respostas de inicializacao de um adaptador em CAN 11 bits 500 kbps (protocolo 6). */

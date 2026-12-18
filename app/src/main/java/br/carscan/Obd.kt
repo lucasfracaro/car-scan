@@ -93,12 +93,16 @@ object Obd {
         resp.entries.sortedBy { if (it.key == "7E8") "" else it.key }
             .firstOrNull { it.value.isNotEmpty() && it.value[0] == modeByte }?.value
 
-    fun supportedPids(elm: Elm327, mode: Int = 1): List<Int> {
+    /** PIDs anunciados pelos bitmaps. [deadline] (nanoTime) interrompe a busca se o prazo acabar. */
+    fun supportedPids(elm: Elm327, mode: Int = 1, timeoutMs: Long = 5000, deadline: Long? = null): List<Int> {
         val pids = sortedSetOf<Int>()
         var base = 0
         while (true) {
+            if (deadline != null && System.nanoTime() > deadline) break
             val cmd = "%02X%02X".format(mode, base) + if (mode == 2) "00" else ""
-            val data = firstEcu(elm.query(cmd), 0x40 + mode) ?: break
+            val q = elm.request(cmd, timeoutMs)
+            if (q.status == QueryStatus.TRANSPORT_ERROR) throw java.io.IOException(q.error ?: "Bluetooth")
+            val data = firstEcu(q.responses, 0x40 + mode)?.takeIf { it.size >= 2 && it[1] == base } ?: break
             val bits = if (mode == 1) data.drop(2).take(4) else data.drop(3).take(4)
             if (bits.size < 4) break
             val mask = (bits[0].toLong() shl 24) or (bits[1].toLong() shl 16) or (bits[2].toLong() shl 8) or bits[3].toLong()
@@ -112,11 +116,12 @@ object Obd {
     fun readPid(elm: Elm327, pid: Int, mode: Int = 1): Reading? = queryPid(elm, pid, mode).reading
 
     /** Le um PID devolvendo tambem o motivo quando nao ha valor (NO DATA, timeout, NRC...). */
-    fun queryPid(elm: Elm327, pid: Int, mode: Int = 1, timeoutMs: Long = 5000): PidResult {
+    fun queryPid(elm: Elm327, pid: Int, mode: Int = 1, timeoutMs: Long = 5000, expectedRx: String? = null): PidResult {
         val cmd = "%02X%02X".format(mode, pid) + if (mode == 2) "00" else ""
-        val q = elm.request(cmd, timeoutMs)
+        val q = elm.request(cmd, timeoutMs, expectedRx)
         if (!q.ok) return PidResult(q, null)
-        val data = firstEcu(q.responses, 0x40 + mode)
+        val data = (if (expectedRx != null) q.responses.filterKeys { it == expectedRx } else q.responses)
+            .let { firstEcu(it, 0x40 + mode) }
             ?: return PidResult(q.withStatus(QueryStatus.UNEXPECTED_RESPONSE, q.raw), null)
         // a resposta tem de ecoar o PID pedido; senao e de outra consulta
         if (data.size < 2 || data[1] != pid) return PidResult(q.withStatus(QueryStatus.UNEXPECTED_RESPONSE, q.raw), null)
@@ -141,6 +146,39 @@ object Obd {
             res[ecu] = codes
         }
         return res
+    }
+
+    /** Leitura de falhas de um modo (03, 07, 0A) ou do status 0101, por modulo, com o motivo quando nao houver. */
+    data class DtcRead(val mode: String, val ecu: String, val status: QueryStatus, val codes: List<String>, val raw: String, val error: String?)
+
+    /**
+     * Foto das falhas OBD (somente leitura: modos 03, 07, 0A e PID 0101). Nunca usa o modo 04.
+     * Cada modulo que respondeu vira uma linha; sem resposta vira uma linha com o status.
+     */
+    fun dtcSnapshot(elm: Elm327, timeoutMs: Long = 1500): List<DtcRead> {
+        val out = mutableListOf<DtcRead>()
+        for (mode in listOf("03", "07", "0A", "0101")) {
+            val q = elm.request(mode, timeoutMs)
+            if (q.status == QueryStatus.TRANSPORT_ERROR) throw java.io.IOException(q.error ?: "Bluetooth")
+            val sid = mode.take(2).toInt(16) + 0x40
+            val positives = q.responses.filterValues { it.isNotEmpty() && it[0] == sid }
+            if (positives.isEmpty()) { out.add(DtcRead(mode, "", q.status, emptyList(), q.raw, q.error)); continue }
+            for ((ecu, data) in positives) {
+                val codes = mutableListOf<String>()
+                if (mode == "0101") {
+                    if (data.size >= 3) codes.add("MIL ${if (data[2] and 0x80 != 0) "acesa" else "apagada"}, ${data[2] and 0x7F} código(s)")
+                } else {
+                    val body = if (elm.isCan) data.drop(2) else data.drop(1)
+                    var i = 0
+                    while (i + 1 < body.size) {
+                        if (body[i] != 0 || body[i + 1] != 0) codes.add(dtcToStr(body[i], body[i + 1]))
+                        i += 2
+                    }
+                }
+                out.add(DtcRead(mode, ecu, QueryStatus.OK, codes, q.raw, null))
+            }
+        }
+        return out
     }
 
     fun readVin(elm: Elm327): String? {

@@ -1,7 +1,10 @@
 package br.carscan
 
-/** Uma leitura de RPM com o momento e a tentativa de partida em que ocorreu. */
-data class RpmPoint(val ms: Long, val attempt: String?, val status: QueryStatus, val rpm: Double?)
+/**
+ * Uma leitura de RPM. [attempt] = tentativa marcada no envio do pedido; [boundary] = a marcacao mudou
+ * entre o envio e a resposta (a amostra fica fora das contas da tentativa).
+ */
+data class RpmPoint(val ms: Long, val attempt: String?, val status: QueryStatus, val rpm: Double?, val boundary: Boolean = false)
 
 /** Uma leitura de tensao (ATRV do adaptador ou 0142 da ECU). */
 data class VoltPoint(val ms: Long, val attempt: String?, val volts: Double)
@@ -9,7 +12,10 @@ data class VoltPoint(val ms: Long, val attempt: String?, val volts: Double)
 /** Valor de um sinal Renault ao longo do tempo (sincronismo, contador de perdas). */
 data class SigPoint(val ms: Long, val attempt: String?, val value: Double)
 
-/** Periodo em que a ECU deixou de responder ao 010C. [attempts] = tentativas marcadas durante o silencio. */
+/**
+ * Periodo em que nem o 010C nem a confirmacao com 0100 tiveram resposta da ECU, com o adaptador ativo.
+ * [attempts] = tentativas marcadas durante o silencio.
+ */
 data class Silence(val startMs: Long, val endMs: Long?, val attempts: Set<String>)
 
 /** Fonte de um canal secundario do perfil de partida. */
@@ -41,30 +47,47 @@ object CrankProfile {
         "2008" to 10000L, "FD8B" to 10000L,
     )
 
-    fun period(key: String) = PERIODS[key] ?: 2000L
+    /** Periodo dos sinais fora da lista de partida (perfil completo). */
+    const val OTHER_PID_MS = 2000L
+    const val OTHER_DID_MS = 3000L
 
-    /** Canais secundarios (tudo menos o 010C), na ordem de prioridade. */
-    fun channels(caps: Capabilities): List<Channel> {
-        val out = mutableListOf(Channel("ATRV", period("ATRV")))
-        for (pid in listOf(0x42, 0x05, 0x0F)) {
+    fun period(key: String, default: Long = 2000L) = PERIODS[key] ?: default
+
+    /** PIDs padrao que o perfil le (alem do 010C). [full] = todos os que a central anuncia e o app decodifica. */
+    fun pids(caps: Capabilities, full: Boolean): List<Int> {
+        val base = listOf(0x42, 0x05, 0x0F).filter { pid ->
             // sem bitmap (central nao informou), tenta as temperaturas; a 0142 so se anunciada
-            val supported = pid in caps.pids || (caps.pids.isEmpty() && pid != 0x42)
-            if (supported) out.add(Channel("01%02X".format(pid), period("01%02X".format(pid)), pid = pid))
+            pid in caps.pids || (caps.pids.isEmpty() && pid != 0x42)
         }
-        for (did in caps.dids) out.add(Channel(did, period(did), did = did))
+        if (!full) return base
+        return base + caps.pids.filter { it != 0x0C && it !in base && (it in Obd.PIDS || it == 0x03) }.sorted()
+    }
+
+    /**
+     * Canais secundarios (tudo menos o 010C), na ordem de prioridade.
+     * [full] = perfil completo (gravacao automatica): todos os PIDs e DIDs que responderam.
+     */
+    fun channels(caps: Capabilities, full: Boolean = false): List<Channel> {
+        val out = mutableListOf(Channel("ATRV", period("ATRV")))
+        for (pid in pids(caps, full)) out.add(Channel("01%02X".format(pid), period("01%02X".format(pid), OTHER_PID_MS), pid = pid))
+        for (did in caps.dids) out.add(Channel(did, period(did, OTHER_DID_MS), did = did))
         return out.sortedBy { it.periodMs }
     }
 
+    fun pidColumn(pid: Int): Column = PID_COLUMNS[pid]
+        ?: Column("pid_01%02X".format(pid), Obd.PIDS[pid]?.name ?: if (pid == 0x03) "Sistema combustivel" else "01%02X".format(pid),
+            Obd.PIDS[pid]?.unit ?: "")
+
     fun sigId(sig: RSig) = "did_${sig.did}_${sig.bix}_${sig.len}"
 
-    fun columns(caps: Capabilities): List<Column> {
-        val chans = channels(caps)
+    fun columns(caps: Capabilities, full: Boolean = false): List<Column> {
         val cols = mutableListOf(ADAPTER_COLUMN, PID_COLUMNS.getValue(0x0C))
-        for (pid in listOf(0x42, 0x05, 0x0F)) if (chans.any { it.pid == pid }) cols.add(PID_COLUMNS.getValue(pid))
+        for (pid in pids(caps, full)) cols.add(pidColumn(pid))
         for (did in caps.dids) cols.addAll(RenaultDuster.BY_DID[did].orEmpty().map { Column(sigId(it), it.name, it.unit) })
         return cols
     }
 }
+
 
 data class CrankReport(
     val cycles: Int,
@@ -89,13 +112,15 @@ data class CrankReport(
 data class CrankTiming(
     val pidTimeoutMs: Long = 1000,
     val didTimeoutMs: Long = 1000,
-    /** Respostas invalidas seguidas do 010C para considerar a ECU em silencio. */
+    /** Pedidos seguidos sem resposta nenhuma da ECU para confirmar com 0100 e declarar silencio. */
     val silentAfter: Int = 3,
     /** Intervalo entre consultas enquanto a ECU esta em silencio (poupa o adaptador e a bateria). */
     val silentPollMs: Long = 500,
     /** Esperas antes de cada tentativa de reconexao do Bluetooth (politica limitada). */
     val reconnectDelaysMs: List<Long> = listOf(1000, 3000, 10000),
     val maxBackoffMs: Long = 30000,
+    /** Fecha a sessao se a ECU ficar em silencio por mais que isso (gravacao automatica). null = nunca. */
+    val closeAfterSilenceMs: Long? = null,
 )
 
 /**
@@ -110,9 +135,12 @@ class CrankCapture(
     private val timing: CrankTiming = CrankTiming(),
     private val reconnect: (() -> Elm327?)? = null,
     private val sleep: (Long) -> Unit = { Thread.sleep(it) },
+    full: Boolean = false,
+    /** Foto das falhas (03/07/0A/0101) no inicio e no fim, gravada em falhas.csv. */
+    private val dtcSnapshots: Boolean = false,
 ) {
     private var elm: Elm327 = elm
-    private val channels = CrankProfile.channels(caps)
+    private val channels = CrankProfile.channels(caps, full)
 
     private class TransportLost(msg: String) : Exception(msg)
 
@@ -128,12 +156,16 @@ class CrankCapture(
     private var reconnects = 0
 
     // vigia da ECU
-    private var badInRow = 0
+    private var noAnswerInRow = 0
     private var silent = false
+    private var rpmUnavailableLogged = false
     private val flaggedAttempts = mutableSetOf<String>()
     private var lastLoss: Double? = null
 
     private val state = channels.associate { it.key to ChannelState() }
+
+    /** Endereco de resposta esperado: so em CAN 11 bits o app sabe que a injecao e a 7E8. */
+    private val rx: String? get() = if (elm.isCan11) RenaultDuster.RX else null
 
     private fun effectivePeriod(ch: Channel): Long {
         val s = state.getValue(ch.key)
@@ -154,8 +186,17 @@ class CrankCapture(
         return best
     }
 
-    private fun put(cells: MutableMap<String, Cell>, id: String, unit: String, q: QueryResult, value: Any?) {
-        session.sample(id, unit, q.status, value, q)
+    /** Executa [read] anotando a tentativa do envio e se a marcacao mudou ate a resposta. */
+    private inline fun <T> timed(read: () -> T): Triple<T, String?, Boolean> {
+        val before = session.attemptId
+        val r = read()
+        val after = session.attemptId
+        return Triple(r, if (before == after) before else before ?: after, before != after)
+    }
+
+    private fun put(cells: MutableMap<String, Cell>, id: String, unit: String, q: QueryResult, value: Any?,
+                    attempt: String?, boundary: Boolean) {
+        session.sample(id, unit, q.status, value, q, attempt, if (boundary) "FRONTEIRA_TENTATIVA" else "OK")
         cells[id] = Cell(value, q.status)
         if (q.status == QueryStatus.TRANSPORT_ERROR) throw TransportLost(q.error ?: "Bluetooth")
     }
@@ -167,33 +208,34 @@ class CrankCapture(
         val status: QueryStatus
         when {
             ch.isAdapterVoltage -> {
-                val (q, v) = elm.adapterVoltage()
+                val (res, a, b) = timed { elm.adapterVoltage() }
+                val (q, v) = res
                 status = q.status
-                if (v != null) volts.add(VoltPoint(session.elapsedMs(), session.attemptId, v))
+                if (v != null && !b) volts.add(VoltPoint(session.elapsedMs(), a, v))
                 line.append("  bat ${v?.let(Obd::fmt) ?: q.status.name}")
-                put(cells, CrankProfile.ADAPTER_COLUMN.id, "V", q, v)
+                put(cells, CrankProfile.ADAPTER_COLUMN.id, "V", q, v, a, b)
             }
             ch.pid != null -> {
-                val col = CrankProfile.PID_COLUMNS.getValue(ch.pid)
-                val r = Obd.queryPid(elm, ch.pid, timeoutMs = timing.pidTimeoutMs)
+                val col = CrankProfile.pidColumn(ch.pid)
+                val (r, a, b) = timed { Obd.queryPid(elm, ch.pid, timeoutMs = timing.pidTimeoutMs, expectedRx = rx) }
                 status = r.status
                 val value = (r.reading?.value as? Number)?.toDouble()
-                if (ch.pid == 0x42 && value != null) ecuVolts.add(VoltPoint(session.elapsedMs(), session.attemptId, value))
-                line.append("  ${col.id} ${value?.let(Obd::fmt) ?: r.status.name}")
-                put(cells, col.id, col.unit, r.query, r.reading?.value)
+                if (ch.pid == 0x42 && value != null && !b) ecuVolts.add(VoltPoint(session.elapsedMs(), a, value))
+                line.append("  ${col.id} ${r.reading?.value?.let(Obd::fmt) ?: r.status.name}")
+                put(cells, col.id, col.unit, r.query, r.reading?.value, a, b)
             }
             else -> {
                 val did = ch.did!!
-                val r = Obd.queryRenault(elm, did, timing.didTimeoutMs)
+                val (r, a, b) = timed { Obd.queryRenault(elm, did, timing.didTimeoutMs) }
                 status = r.status
                 for (sig in RenaultDuster.BY_DID[did].orEmpty()) {
                     val s = r.statusOf(sig)
                     val x = r.values[sig]
-                    session.sample(CrankProfile.sigId(sig), sig.unit, s, x, r.query)
+                    session.sample(CrankProfile.sigId(sig), sig.unit, s, x, r.query, a, if (b) "FRONTEIRA_TENTATIVA" else "OK")
                     cells[CrankProfile.sigId(sig)] = Cell(x, s)
                     line.append("\n   ${sig.name}: ${x?.let(Obd::fmt) ?: s.name} ${if (x != null) sig.unit else ""}")
                     if (x == null) continue
-                    val p = SigPoint(session.elapsedMs(), session.attemptId, x)
+                    val p = SigPoint(session.elapsedMs(), a, x)
                     if (did == "2016" || did == "2014") sync.getOrPut(sig.name) { mutableListOf() }.add(p)
                     if (did == "2162") {
                         val prev = lastLoss
@@ -209,25 +251,48 @@ class CrankCapture(
         if (status == QueryStatus.OK) st.fails = 0 else st.fails++
     }
 
-    /** Atualiza o vigia da ECU a partir do status do 010C (um PID conhecido e suportado). */
+    /** Confirma se a ECU responde com o 0100 (PID que toda central OBD atende). */
+    private fun probe(): QueryResult {
+        val q = elm.request("0100", timing.pidTimeoutMs, rx)
+        if (q.status == QueryStatus.TRANSPORT_ERROR) throw TransportLost(q.error ?: "Bluetooth")
+        return q
+    }
+
+    /**
+     * Vigia da ECU a partir do 010C. Qualquer resposta da central (positiva, negativa, truncada) prova que ela
+     * esta viva; so NO DATA, timeout e erro de barramento contam como "sem resposta". Antes de declarar silencio,
+     * confirma com 0100. Erro do proprio adaptador nao conta para nenhum lado.
+     */
     private fun watchEcu(status: QueryStatus) {
         val now = session.elapsedMs()
-        if (status == QueryStatus.OK) {
-            badInRow = 0
-            if (silent) {
-                silent = false
-                val s = silences.removeAt(silences.lastIndex)
-                silences.add(s.copy(endMs = now))
-                session.event("ECU_RESPONDING", "voltou a responder após ${now - s.startMs} ms")
+        when (status) {
+            QueryStatus.OK, QueryStatus.NEGATIVE_RESPONSE, QueryStatus.UNEXPECTED_RESPONSE, QueryStatus.PARSE_ERROR -> {
+                noAnswerInRow = 0
+                if (silent) endSilence(now, "voltou a responder ao 010C")
+                if (status != QueryStatus.OK && !rpmUnavailableLogged) {
+                    rpmUnavailableLogged = true
+                    session.event("RPM_UNAVAILABLE", "ECU respondeu ao 010C, mas sem RPM válida ($status)")
+                }
+                if (status == QueryStatus.OK) rpmUnavailableLogged = false
+                return
             }
-            return
+            QueryStatus.NO_DATA, QueryStatus.TIMEOUT, QueryStatus.BUS_ERROR -> noAnswerInRow++
+            else -> return
         }
-        badInRow++
-        if (!silent && badInRow >= timing.silentAfter) {
+        if (!silent && noAnswerInRow >= timing.silentAfter) {
+            val p = probe()
+            if (p.ok) {
+                noAnswerInRow = 0
+                if (!rpmUnavailableLogged) {
+                    rpmUnavailableLogged = true
+                    session.event("RPM_UNAVAILABLE", "010C sem resposta, mas a ECU respondeu ao 0100: ECU viva, RPM indisponível")
+                }
+                return
+            }
             silent = true
             silences.add(Silence(now, null, emptySet()))
             if (session.attemptId == null) session.event("ECU_SILENT",
-                "010C sem resposta $badInRow vezes seguidas ($status); adaptador ativo. Normal com a chave desligada.")
+                "010C e 0100 sem resposta (${p.status}); adaptador ativo. Pode ser chave desligada: o app não lê o estado da chave.")
         }
         val a = session.attemptId
         if (silent && a != null) {
@@ -237,13 +302,20 @@ class CrankCapture(
         }
     }
 
+    private fun endSilence(now: Long, why: String) {
+        silent = false
+        val s = silences.removeAt(silences.lastIndex)
+        silences.add(s.copy(endMs = now))
+        session.event("ECU_RESPONDING", "$why após ${now - s.startMs} ms")
+    }
+
     /** ECU muda durante uma tentativa marcada: registra e confirma com PID conhecido e cabecalho. */
     private fun lostDuringAttempt(status: QueryStatus) {
         session.event("ECU_LOST_DURING_ATTEMPT", "010C sem resposta ($status) com a tentativa marcada (chave ligada)")
-        val header = if (elm.isCan && caps.dids.isNotEmpty()) (if (Obd.selectRenault(elm)) "cabeçalho reenviado OK" else "adaptador não confirmou o cabeçalho") else "cabeçalho não alterado"
-        val probe = elm.request("0100", timing.pidTimeoutMs)
-        if (probe.status == QueryStatus.TRANSPORT_ERROR) throw TransportLost(probe.error ?: "Bluetooth")
-        session.event("ECU_PROBE", "0100 ${probe.status} [${probe.raw}]; protocolo ${elm.protocol}; $header")
+        val header = if (elm.isCan11 && caps.dids.isNotEmpty()) (if (Obd.selectRenault(elm)) "cabeçalho reenviado OK" else "adaptador não confirmou o cabeçalho") else "cabeçalho não alterado"
+        val p = probe()
+        session.event("ECU_PROBE", "0100 ${p.status} [${p.raw}]; protocolo ${elm.protocol}; $header")
+        if (p.ok) endSilence(session.elapsedMs(), "respondeu ao 0100 de confirmação")
     }
 
     private fun cycle(isRunning: () -> Boolean, onCycle: (String) -> Unit) {
@@ -252,10 +324,10 @@ class CrankCapture(
         val cells = LinkedHashMap<String, Cell>()
         val line = StringBuilder()
         try {
-            val r = Obd.queryPid(elm, 0x0C, timeoutMs = timing.pidTimeoutMs)
+            val (r, a, b) = timed { Obd.queryPid(elm, 0x0C, timeoutMs = timing.pidTimeoutMs, expectedRx = rx) }
             val v = (r.reading?.value as? Number)?.toDouble()
-            put(cells, "rpm", "rpm", r.query, r.reading?.value)
-            rpm.add(RpmPoint(session.elapsedMs(), session.attemptId, r.status, v))
+            put(cells, "rpm", "rpm", r.query, r.reading?.value, a, b)
+            rpm.add(RpmPoint(session.elapsedMs(), a, r.status, v, b))
             line.append("rpm ${v?.let(Obd::fmt) ?: r.status.name}")
             watchEcu(r.status)
             if (silent) {
@@ -269,37 +341,65 @@ class CrankCapture(
             session.row(cells, wall, ms)
             onCycle(Csv.iso(wall).substring(11, 23) + (session.attemptId?.let { " [$it]" } ?: "") + "  " + line)
         }
-        if (silent && isRunning()) sleep(timing.silentPollMs)
+        if (silent) pause(timing.silentPollMs, isRunning)
     }
 
-    /** Tenta reconectar com esperas crescentes. Devolve true se voltou. */
+    /** Espera em fatias curtas, parando assim que [isRunning] ficar falso (PARAR durante a espera). */
+    private fun pause(ms: Long, isRunning: () -> Boolean) {
+        var left = ms
+        while (left > 0 && isRunning()) {
+            val step = minOf(left, 200)
+            sleep(step)
+            left -= step
+        }
+    }
+
+    /** Tenta reconectar com esperas crescentes e cancelaveis. Devolve true se voltou. */
     private fun tryReconnect(isRunning: () -> Boolean): Boolean {
         val rc = reconnect ?: return false
         for ((i, delay) in timing.reconnectDelaysMs.withIndex()) {
+            pause(delay, isRunning)
             if (!isRunning()) return false
-            sleep(delay)
             session.event("RECONNECT_ATTEMPT", "${i + 1} de ${timing.reconnectDelaysMs.size}")
             val e = runCatching { rc() }.getOrNull() ?: continue
+            if (!isRunning()) return false
             elm = e
             reconnects++
-            badInRow = 0
-            if (e.isCan && caps.dids.isNotEmpty()) Obd.selectRenault(e)
-            session.event("RECONNECTED", "protocolo ${e.protocol}")
+            noAnswerInRow = 0
+            if (e.isCan11 && caps.dids.isNotEmpty()) Obd.selectRenault(e)
+            val p = runCatching { e.request("0100", timing.pidTimeoutMs, rx) }.getOrNull()
+            session.event("RECONNECTED", "adaptador pronto; protocolo ${e.protocol}; ECU ${
+                if (p?.ok == true) "respondeu ao 0100" else "sem resposta ao 0100 (${p?.status})"}" +
+                if (e.initIssues.isNotEmpty()) "; inicialização: ${e.initIssues.joinToString(", ")}" else "")
             return true
         }
         return false
     }
 
+    private fun snapshot(label: String) {
+        if (!dtcSnapshots) return
+        runCatching { session.dtc(label, Obd.dtcSnapshot(elm, timing.pidTimeoutMs)) }
+            .onFailure { session.event("DTC_SNAPSHOT", "$label: falhou (${it.message})") }
+    }
+
     /**
-     * Grava ate [isRunning] ficar falso ou a reconexao falhar. Sempre fecha a sessao (finally),
-     * inclusive em erro, preservando o que ja foi gravado.
+     * Grava ate [isRunning] ficar falso, a ECU sumir por mais que [CrankTiming.closeAfterSilenceMs] ou a
+     * reconexao falhar. Sempre fecha a sessao (finally), inclusive em erro, preservando o que ja foi gravado.
      */
     fun run(isRunning: () -> Boolean, onCycle: (String) -> Unit = {}): CrankReport {
         var cycles = 0
         var endReason = "parado pelo usuário"
         var complete = true
+        var transportOk = true
         try {
+            snapshot("inicio")
             while (isRunning()) {
+                val limit = timing.closeAfterSilenceMs
+                val since = silences.lastOrNull()?.takeIf { silent }?.startMs
+                if (limit != null && since != null && session.elapsedMs() - since > limit) {
+                    endReason = "ECU sem resposta por mais de ${limit / 60000} min (provavelmente carro desligado)"
+                    break
+                }
                 try {
                     cycle(isRunning, onCycle)
                     cycles++
@@ -307,6 +407,7 @@ class CrankCapture(
                     cycles++
                     session.event("DISCONNECT", e.message ?: "")
                     if (!tryReconnect(isRunning)) {
+                        transportOk = false
                         if (isRunning()) {
                             endReason = "conexão Bluetooth perdida: ${e.message}"
                             complete = false
@@ -315,6 +416,7 @@ class CrankCapture(
                     }
                 }
             }
+            if (transportOk && !silent) snapshot("fim")
         } catch (e: Exception) {
             endReason = "erro: ${e.message ?: e.javaClass.simpleName}"
             complete = false
@@ -322,19 +424,24 @@ class CrankCapture(
         } finally {
             session.close(endReason, complete)
         }
-        return CrankReport(cycles, session.elapsedMs(), endReason, complete, rpm, volts, ecuVolts, sync, loss,
+        val report = CrankReport(cycles, session.elapsedMs(), endReason, complete, rpm, volts, ecuVolts, sync, loss,
             session.attemptWindows(), silences, reconnects, state.mapValues { it.value.reads })
+        runCatching { session.writeSummary(report.summary()) }
+        return report
     }
 }
 
 /**
  * Interpretacao prudente do modo Partida. So fala de rotacao dentro de uma tentativa marcada pelo usuario,
- * separa "sem resposta" de "RPM valida zero" e nunca afirma defeito de peca: aponta o que medir.
+ * separa "sem resposta" de "RPM valida zero", exige cobertura minima e nunca afirma defeito de peca.
  */
 object CrankAnalysis {
     const val LOW_VOLTAGE = 9.6
     /** Abaixo disso, uma partida curta pode passar entre duas leituras de RPM. */
     const val MIN_RPM_RATE = 2.0
+    /** Lacuna maxima (inclusive no inicio e no fim da janela) para a tentativa ter cobertura suficiente. */
+    const val MAX_GAP_MS = 1000L
+    const val MIN_VALID = 3
 
     private fun counts(pts: List<RpmPoint>) =
         pts.filter { it.status != QueryStatus.OK }.groupingBy { it.status }.eachCount().entries.joinToString(", ") { "${it.key} x${it.value}" }
@@ -359,16 +466,16 @@ object CrankAnalysis {
         val outside = r.silences.filter { it.attempts.isEmpty() }
         if (outside.isNotEmpty()) {
             val total = outside.sumOf { (it.endMs ?: r.durationMs) - it.startMs } / 1000.0
-            out.add("A ECU ficou sem responder ${outside.size} vez(es) fora das tentativas (${Obd.fmt(total)} s no total), " +
-                "com o adaptador ativo. Isso é normal com a chave desligada (ciclo de chave) e não indica defeito.")
+            out.add("A ECU não respondeu (010C e 0100) ${outside.size} vez(es) fora das tentativas (${Obd.fmt(total)} s no total), " +
+                "com o adaptador ativo. O app não lê o estado da chave: com a chave desligada isso é esperado; " +
+                "se a chave estava ligada, vale investigar alimentação e comunicação da ECU.")
         }
         r.volts.minByOrNull { it.volts }?.let { m ->
-            out.add("Tensão mínima lida pelo adaptador (ATRV): ${Obd.fmt(m.volts)} V. É amostrada; o mínimo real pode ter sido menor.")
-            if (m.volts < LOW_VOLTAGE) out.add("Ficou abaixo de ${Obd.fmt(LOW_VOLTAGE)} V (referência genérica, não especificação da ECU): " +
-                "vale medir a queda de tensão na bateria, cabos e massas durante a partida.")
+            out.add("Tensão mínima do adaptador (ATRV, no conector OBD) em toda a gravação: ${Obd.fmt(m.volts)} V. " +
+                "É amostrada; o mínimo real pode ter sido menor.")
         }
         r.ecuVolts.minByOrNull { it.volts }?.let { m ->
-            out.add("Tensão mínima informada pela ECU (0142): ${Obd.fmt(m.volts)} V.")
+            out.add("Tensão mínima informada pela ECU (0142) em toda a gravação: ${Obd.fmt(m.volts)} V (outro ponto físico que o ATRV).")
         }
         for ((name, pts) in r.syncStates) {
             out.add("$name: valores vistos ${pts.map { Obd.fmt(it.value) }.distinct().joinToString(", ")} " +
@@ -399,27 +506,44 @@ object CrankAnalysis {
     private fun attempt(a: AttemptWindow, r: CrankReport): List<String> {
         val id = a.id
         val out = mutableListOf<String>()
-        val dur = ((a.endMs ?: r.durationMs) - a.startMs).coerceAtLeast(1)
+        val end = a.endMs ?: r.durationMs
+        val dur = (end - a.startMs).coerceAtLeast(1)
         out.add("Tentativa $id (${outcomeText(a.outcome)}, ${Obd.fmt(dur / 1000.0)} s):")
         if (r.silences.any { id in it.attempts }) {
-            out.add("  ATENÇÃO: a ECU parou de responder durante esta tentativa, com o adaptador ativo e a chave ligada. " +
+            out.add("  ATENÇÃO: a ECU parou de responder (010C e 0100) durante esta tentativa, com o adaptador ativo e a chave ligada. " +
                 "Verificar alimentação da ECU, relé principal, fusíveis, massas e a rede de diagnóstico; o resultado da " +
                 "confirmação com 0100 e do cabeçalho está em eventos.csv (ECU_PROBE). Não conclui defeito da ECU sozinho.")
         }
-        val pts = r.rpm.filter { it.attempt == id }
-        if (pts.isEmpty()) { out.add("  Nenhuma leitura de RPM durante a marcação."); return out }
+        r.volts.filter { it.attempt == id }.minByOrNull { it.volts }?.let { m ->
+            out.add("  Tensão mínima do adaptador (ATRV) nesta tentativa: ${Obd.fmt(m.volts)} V" +
+                if (m.volts < LOW_VOLTAGE) " — abaixo de ${Obd.fmt(LOW_VOLTAGE)} V (referência genérica, não especificação da ECU): " +
+                    "vale medir a queda de tensão na bateria, cabos e massas durante a partida." else ".")
+        }
+        r.ecuVolts.filter { it.attempt == id }.minByOrNull { it.volts }?.let { m ->
+            out.add("  Tensão mínima informada pela ECU (0142) nesta tentativa: ${Obd.fmt(m.volts)} V.")
+        }
+        val boundary = r.rpm.count { it.boundary && it.attempt == id }
+        val pts = r.rpm.filter { it.attempt == id && !it.boundary }
+        if (boundary > 0) out.add("  $boundary leitura(s) de RPM cruzaram o início/fim da marcação e ficaram fora das contas.")
+        if (pts.isEmpty()) { out.add("  Nenhuma leitura de RPM durante a marcação: evidência insuficiente."); return out }
         val ok = pts.filter { it.status == QueryStatus.OK && it.rpm != null }
         if (ok.isEmpty()) {
             out.add("  RPM indisponível (${counts(pts)}). Isso NÃO é RPM zero: a ECU não respondeu ou a resposta foi inválida. " +
                 "Verificar primeiro a comunicação (adaptador, alimentação e massa da ECU) antes de suspeitar de sensores.")
             return out
         }
+        val times = ok.map { it.ms }
+        val edgeStart = times.first() - a.startMs
+        val edgeEnd = end - times.last()
+        val maxGap = (listOf(edgeStart, edgeEnd) + times.zipWithNext().map { (x, y) -> y - x }).max()
         val rate = ok.size * 1000.0 / dur
-        val maxGap = ok.map { it.ms }.zipWithNext().maxOfOrNull { (x, y) -> y - x }
-        val coverage = "${ok.size} de ${pts.size} leituras válidas, ${Obd.fmt(rate)} por segundo" +
-            (maxGap?.let { ", maior intervalo $it ms" } ?: "")
+        val coverage = "${ok.size} de ${pts.size} leituras válidas, ${Obd.fmt(rate)} por segundo, maior lacuna $maxGap ms " +
+            "(início ${edgeStart} ms, fim ${edgeEnd} ms)"
         val max = ok.maxOf { it.rpm!! }
+        val enough = ok.size >= MIN_VALID && maxGap <= MAX_GAP_MS && ok.size * 2 >= pts.size
         when {
+            !enough && max == 0.0 -> out.add("  Evidência insuficiente: RPM válida 0 em parte da janela, mas com cobertura baixa ($coverage). " +
+                "Não dá para concluir que a ECU não percebeu rotação.")
             max == 0.0 -> out.add("  RPM válida igual a 0 durante o giro marcado ($coverage). " +
                 "É um indício de que a ECU não percebeu rotação, não uma prova de defeito: confirmar com osciloscópio " +
                 "no sensor de rotação (CKP), chicote e conector durante a falha antes de trocar peças.")
@@ -429,8 +553,9 @@ object CrankAnalysis {
                 "Isso mostra que algum giro foi percebido, mas não comprova sinal de rotação íntegro em toda a janela " +
                 "nem sincronismo correto. Comparar com uma partida boa gravada nas mesmas condições.")
         }
-        if (rate < MIN_RPM_RATE) out.add("  Resolução baixa: menos de ${Obd.fmt(MIN_RPM_RATE)} leituras de RPM por segundo; " +
-            "uma partida curta pode ter passado entre leituras. Use \"Preparar\" com o carro funcionando para o app pular sinais sem resposta.")
+        if (rate < MIN_RPM_RATE || maxGap > MAX_GAP_MS) out.add("  Resolução baixa: menos de ${Obd.fmt(MIN_RPM_RATE)} leituras de RPM por segundo " +
+            "ou lacuna acima de $MAX_GAP_MS ms; uma partida curta pode ter passado entre leituras. " +
+            "Use \"Preparar partida\" com o carro funcionando para o app pular sinais sem resposta.")
         val bad = pts.size - ok.size
         if (bad > 0) out.add("  $bad leitura(s) de RPM sem resposta válida: ${counts(pts)}")
         return out
