@@ -1,9 +1,27 @@
 package br.carscan
 
+import java.util.Locale
+
 /** PIDs padrao OBD2 (modo 01/02), funcoes de falhas e modulos. */
 data class Pid(val name: String, val unit: String, val bytes: Int, val fn: (List<Int>) -> Any)
 
 data class Reading(val name: String, val value: Any, val unit: String)
+
+/** Leitura de um PID com o status da consulta. [reading] so existe quando status == OK. */
+data class PidResult(val query: QueryResult, val reading: Reading?) {
+    val status: QueryStatus get() = query.status
+}
+
+/** Leitura de um DID Renault com o status da consulta e o status de cada sinal. */
+data class DidResult(val did: String, val query: QueryResult, val values: Map<RSig, Double>) {
+    val status: QueryStatus get() = query.status
+    /** Status individual: um sinal que nao coube no payload vira PARSE_ERROR, os demais ficam OK. */
+    fun statusOf(sig: RSig): QueryStatus = when {
+        status != QueryStatus.OK -> status
+        sig in values -> QueryStatus.OK
+        else -> QueryStatus.PARSE_ERROR
+    }
+}
 
 object Obd {
     private fun u16(d: List<Int>) = d[0] * 256 + d[1]
@@ -57,7 +75,7 @@ object Obd {
     )
 
     fun fmt(v: Any): String = when (v) {
-        is Double -> if (v == Math.floor(v) && Math.abs(v) < 1e6) v.toLong().toString() else "%.2f".format(v)
+        is Double -> if (v == Math.floor(v) && Math.abs(v) < 1e6) v.toLong().toString() else String.format(Locale.US, "%.2f", v)
         else -> v.toString()
     }
 
@@ -91,10 +109,20 @@ object Obd {
         return pids.filter { it % 0x20 != 0 }
     }
 
-    fun readPid(elm: Elm327, pid: Int, mode: Int = 1): Reading? {
+    fun readPid(elm: Elm327, pid: Int, mode: Int = 1): Reading? = queryPid(elm, pid, mode).reading
+
+    /** Le um PID devolvendo tambem o motivo quando nao ha valor (NO DATA, timeout, NRC...). */
+    fun queryPid(elm: Elm327, pid: Int, mode: Int = 1, timeoutMs: Long = 5000): PidResult {
         val cmd = "%02X%02X".format(mode, pid) + if (mode == 2) "00" else ""
-        val data = firstEcu(elm.query(cmd), 0x40 + mode) ?: return null
-        return decode(pid, if (mode == 1) data.drop(2) else data.drop(3))
+        val q = elm.request(cmd, timeoutMs)
+        if (!q.ok) return PidResult(q, null)
+        val data = firstEcu(q.responses, 0x40 + mode)
+            ?: return PidResult(q.withStatus(QueryStatus.UNEXPECTED_RESPONSE, q.raw), null)
+        // a resposta tem de ecoar o PID pedido; senao e de outra consulta
+        if (data.size < 2 || data[1] != pid) return PidResult(q.withStatus(QueryStatus.UNEXPECTED_RESPONSE, q.raw), null)
+        val r = decode(pid, if (mode == 1) data.drop(2) else data.drop(3))
+            ?: return PidResult(q.withStatus(QueryStatus.PARSE_ERROR, "resposta curta: ${q.raw}"), null)
+        return PidResult(q, r)
     }
 
     fun dtcToStr(b1: Int, b2: Int) = "${"PCBU"[b1 shr 6]}${(b1 shr 4) and 3}%X%02X".format(b1 and 0x0F, b2)
@@ -163,10 +191,21 @@ object Obd {
 
     /** Le um DID Renault (servico 22) na injecao. Precisa de ATSH7E0/ATCRA7E8 antes. */
     fun readRenault(elm: Elm327, did: String): List<Pair<RSig, Double>>? {
-        val d = elm.query("22$did", 1500)[RenaultDuster.RX] ?: return null
-        if (d.size < 4 || d[0] != 0x62 || "%02X%02X".format(d[1], d[2]) != did) return null
+        val r = queryRenault(elm, did)
+        return if (r.status == QueryStatus.OK) r.values.toList() else null
+    }
+
+    /** Como [readRenault], mas preserva o motivo da falha e o status de cada sinal. */
+    fun queryRenault(elm: Elm327, did: String, timeoutMs: Long = 1500): DidResult {
+        val q = elm.request("22$did", timeoutMs, RenaultDuster.RX)
+        if (!q.ok) return DidResult(did, q, emptyMap())
+        val d = q.responses[RenaultDuster.RX].orEmpty()
+        if (d.size < 4 || d[0] != 0x62 || "%02X%02X".format(d[1], d[2]) != did.uppercase())
+            return DidResult(did, q.withStatus(QueryStatus.UNEXPECTED_RESPONSE, q.raw), emptyMap())
         val payload = d.drop(3)
-        return RenaultDuster.BY_DID[did]?.mapNotNull { sig -> sig.decode(payload)?.let { sig to it } }
+        val values = LinkedHashMap<RSig, Double>()
+        for (sig in RenaultDuster.BY_DID[did].orEmpty()) sig.decode(payload)?.let { values[sig] = it }
+        return DidResult(did, q, values)
     }
 
     fun selectRenault(elm: Elm327) { elm.send("ATSH${RenaultDuster.TX}"); elm.send("ATCRA${RenaultDuster.RX}") }
