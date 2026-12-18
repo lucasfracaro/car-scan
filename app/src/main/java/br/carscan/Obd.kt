@@ -208,7 +208,17 @@ object Obd {
         return DidResult(did, q, values)
     }
 
-    fun selectRenault(elm: Elm327) { elm.send("ATSH${RenaultDuster.TX}"); elm.send("ATCRA${RenaultDuster.RX}") }
+    /** Aponta o adaptador para a injecao (7E0 -> 7E8). Devolve false se o ELM327 nao confirmou com OK. */
+    fun selectRenault(elm: Elm327): Boolean {
+        val a = elm.send("ATSH${RenaultDuster.TX}")
+        val b = elm.send("ATCRA${RenaultDuster.RX}")
+        return a.any { it.uppercase() == "OK" } && b.any { it.uppercase() == "OK" }
+    }
 
-    fun resetHeaders(elm: Elm327) { elm.send("ATAR"); elm.send("ATSH7DF") }
+    /** Volta ao cabecalho funcional padrao. So faz sentido em CAN 11 bits; em outros protocolos nao mexe. */
+    fun resetHeaders(elm: Elm327) {
+        if (!elm.isCan) return
+        elm.send("ATAR")
+        if (elm.protocol in setOf("6", "8")) elm.send("ATSH7DF")
+    }
 }

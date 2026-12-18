@@ -50,6 +50,16 @@ object Csv {
 /** Coluna fixa da tabela larga. [id] e estavel; [label] e o nome mostrado no cabecalho. */
 data class Column(val id: String, val label: String, val unit: String = "")
 
+/** Janela de uma tentativa de partida marcada pelo usuario. [endMs] nulo = ainda aberta. */
+data class AttemptWindow(val id: String, val startMs: Long, val endMs: Long?, val outcome: String?)
+
+/** Resultado informado pelo usuario ao fim de uma tentativa. */
+object Outcome {
+    const val STARTED = "PEGOU"
+    const val NOT_STARTED = "NAO_PEGOU"
+    const val INCONCLUSIVE = "INCONCLUSIVA"
+}
+
 /** Celula da tabela larga: valor (pode ser nulo) e o status da leitura. */
 data class Cell(val value: Any?, val status: QueryStatus)
 
@@ -75,6 +85,7 @@ class Session internal constructor(
     private val long = writer("amostras.csv")
     private val events = writer("eventos.csv")
     private var attemptSeq = 0
+    private val windows = mutableListOf<AttemptWindow>()
     var rows = 0
         private set
     var closed = false
@@ -97,7 +108,7 @@ class Session internal constructor(
         wide.write(Csv.line(listOf("hora", "ms", "tentativa") +
             columns.flatMap { listOf(if (it.unit.isEmpty()) it.label else "${it.label} (${it.unit})", "${it.id}_status") }))
         wide.newLine()
-        long.write(Csv.line(listOf("session_id", "tentativa", "hora", "ms", "sinal", "pedido", "status",
+        long.write(Csv.line(listOf("session_id", "tentativa", "hora", "ms", "ms_envio", "sinal", "pedido", "status",
             "valor", "unidade", "latencia_ms", "erro", "resposta_bruta")))
         long.newLine()
         events.write(Csv.line(listOf("hora", "ms", "evento", "tentativa", "detalhes")))
@@ -117,7 +128,8 @@ class Session internal constructor(
     @Synchronized
     fun sample(signal: String, unit: String, status: QueryStatus, value: Any?, q: QueryResult?) {
         if (closed) return
-        long.write(Csv.line(listOf(id, attemptId ?: "", Csv.iso(clock.wallMs()), elapsedMs().toString(), signal,
+        val sentMs = q?.exchange?.let { ((it.startedNanos - startMono) / 1_000_000).toString() } ?: ""
+        long.write(Csv.line(listOf(id, attemptId ?: "", Csv.iso(clock.wallMs()), elapsedMs().toString(), sentMs, signal,
             q?.command ?: "", status.name, if (status == QueryStatus.OK) Csv.value(value) else "", unit,
             q?.latencyMs?.toString() ?: "", q?.error ?: "", q?.raw ?: "")))
         long.newLine()
@@ -156,14 +168,39 @@ class Session internal constructor(
         return if (cur == null) {
             val id = "T${++attemptSeq}"
             attemptId = id
+            windows.add(AttemptWindow(id, elapsedMs(), null, null))
             event("ATTEMPT_STARTED", "marcado pelo usuário")
             id
         } else {
             event("ATTEMPT_ENDED", "marcado pelo usuário")
+            endWindow(cur)
             attemptId = null
             null
         }
     }
+
+    private fun endWindow(id: String) {
+        val i = windows.indexOfLast { it.id == id }
+        if (i >= 0 && windows[i].endMs == null) windows[i] = windows[i].copy(endMs = elapsedMs())
+    }
+
+    /** Registra se o motor pegou na tentativa [attempt] (ver [Outcome]). */
+    @Synchronized
+    fun setOutcome(attempt: String, outcome: String) {
+        val i = windows.indexOfLast { it.id == attempt }
+        if (i < 0) return
+        windows[i] = windows[i].copy(outcome = outcome)
+        if (closed) return
+        events.write(Csv.line(listOf(Csv.iso(clock.wallMs()), elapsedMs().toString(), "ATTEMPT_RESULT", attempt, outcome)))
+        events.newLine()
+        flush()
+    }
+
+    /** Ultima tentativa marcada (aberta ou fechada). */
+    val lastAttempt: AttemptWindow? @Synchronized get() = windows.lastOrNull()
+
+    @Synchronized
+    fun attemptWindows(): List<AttemptWindow> = windows.toList()
 
     @Synchronized
     fun flush() { wide.flush(); long.flush(); events.flush() }
@@ -172,7 +209,7 @@ class Session internal constructor(
     @Synchronized
     fun close(reason: String, complete: Boolean = true) {
         if (closed) return
-        if (attemptId != null) { event("ATTEMPT_ENDED", "fim da sessão"); attemptId = null }
+        attemptId?.let { event("ATTEMPT_ENDED", "fim da sessão"); endWindow(it); attemptId = null }
         event("SESSION_END", reason)
         closed = true
         listOf(wide, long, events).forEach { runCatching { it.close() } }
