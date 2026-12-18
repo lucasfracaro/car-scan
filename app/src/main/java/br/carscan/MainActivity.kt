@@ -23,9 +23,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.Executors
 
@@ -33,11 +31,17 @@ class MainActivity : Activity() {
 
     private val spp: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
     private val worker = Executors.newSingleThreadExecutor()
-    @Volatile private var running = false
+    private val gate = JobGate()
+    private val running: Boolean get() = gate.isRunning
     private var socket: BluetoothSocket? = null
     private var elm: Elm327? = null
-    private var lastCsv: String? = null
-    private var lastCsvName: String? = null
+    private var adapterVersion = ""
+    private val store by lazy { SessionStore(File(filesDir, "sessions")) }
+    /** Gravacao em andamento (para o botao Marcar giro). */
+    @Volatile private var current: Session? = null
+    @Volatile private var lastSession: File? = null
+    /** Sessoes ainda nao exportadas para Downloads (recuperadas ou com falha ao exportar). */
+    private val pending = linkedSetOf<File>()
 
     private lateinit var status: TextView
     private lateinit var out: TextView
@@ -80,7 +84,8 @@ class MainActivity : Activity() {
             "Freeze frame" to { job(::freeze) }))
         root.addView(row("Ao vivo" to { job(::live) }, "Partida" to { job(::crank) }, "Renault" to { job(::renault) },
             "Módulos" to { job(::modules) }))
-        root.addView(row("PARAR" to { running = false }, "Salvar CSV" to ::saveCsv, "Apagar falhas" to ::confirmClear))
+        root.addView(row("PARAR" to ::stopJob, "Marcar giro" to ::markAttempt, "Salvar CSV" to ::saveCsv,
+            "Apagar falhas" to ::confirmClear))
 
         out = TextView(this).apply { typeface = Typeface.MONOSPACE; textSize = 13f; setTextIsSelectable(true) }
         scroll = ScrollView(this).apply { addView(out) }
@@ -89,10 +94,25 @@ class MainActivity : Activity() {
 
         print("Car Scan - leitor OBD2 para ELM327\n\n1. Pareie o ELM327 nas configurações de Bluetooth do Android (senha 1234 ou 0000).\n" +
             "2. Ligue a chave do carro.\n3. Toque em Conectar.\n")
+        recoverSessions()
+    }
+
+    /** Gravacoes que ficaram abertas (app fechado no meio) sao marcadas como incompletas e mantidas. */
+    private fun recoverSessions() = worker.execute {
+        try {
+            store.recoverIncomplete()
+            for (s in store.unexportedIncomplete()) {
+                synchronized(pending) { pending.add(s.dir) }
+                print("Gravação interrompida recuperada: ${s.id}. Os dados até a interrupção foram mantidos; toque em Salvar CSV para exportar.")
+            }
+        } catch (ex: Exception) {
+            print("Não consegui verificar gravações anteriores: ${ex.message}")
+        }
     }
 
     override fun onDestroy() {
-        running = false
+        gate.stop()
+        current?.close("app fechado", complete = false)
         try { socket?.close() } catch (_: Exception) {}
         worker.shutdownNow()
         super.onDestroy()
@@ -107,14 +127,28 @@ class MainActivity : Activity() {
     private fun job(f: (Elm327) -> Unit) {
         val e = elm
         if (e == null) { print("Conecte ao ELM327 primeiro."); return }
-        if (running) { print("Aguarde ou toque em PARAR."); return }
-        running = true
+        if (!gate.tryStart()) { busy(); return }
         worker.execute {
             try { f(e) } catch (ex: Exception) { print("Erro: ${ex.message}") } finally {
-                running = false
                 try { Obd.resetHeaders(e) } catch (_: Exception) {}
+                gate.finish() // so libera nova tarefa depois de fechar arquivos e restaurar o adaptador
             }
         }
+    }
+
+    private fun busy() = print(if (gate.state == JobGate.State.STOPPING) "Finalizando a tarefa anterior, aguarde." else "Aguarde ou toque em PARAR.")
+
+    private fun stopJob() {
+        if (gate.state == JobGate.State.RUNNING) print("Parando... (os dados ficam salvos)")
+        gate.stop()
+    }
+
+    private fun markAttempt() {
+        val s = current
+        if (s == null || s.kind != "partida") { print("Use \"Marcar giro\" durante o modo Partida."); return }
+        val id = s.toggleAttempt()
+        print(if (id != null) "\n>>> TENTATIVA $id: girando. Toque em \"Marcar giro\" de novo ao soltar a chave.\n"
+              else "\n<<< Fim da tentativa.\n")
     }
 
     // ---------------------------------------------------------------- Bluetooth
@@ -141,8 +175,7 @@ class MainActivity : Activity() {
 
     @SuppressLint("MissingPermission")
     private fun connect(dev: BluetoothDevice) {
-        if (running) return
-        running = true
+        if (!gate.tryStart()) { busy(); return }
         setStatus("Conectando a ${dev.name}...")
         worker.execute {
             try {
@@ -156,6 +189,7 @@ class MainActivity : Activity() {
                 val e = Elm327(s.inputStream, s.outputStream)
                 val (ver, first) = e.init()
                 elm = e
+                adapterVersion = ver
                 setStatus("Conectado: $ver | ${e.protocolName()}")
                 print("Adaptador: $ver")
                 if (e.parse(first).isEmpty()) print("Aviso: o carro não respondeu (${first.joinToString(" ")}). Chave ligada?")
@@ -164,7 +198,7 @@ class MainActivity : Activity() {
                 setStatus("Falha ao conectar")
                 print("Não conectou: ${ex.message}")
             } finally {
-                running = false
+                gate.finish()
             }
         }
     }
@@ -207,72 +241,92 @@ class MainActivity : Activity() {
         }
     }
 
-    private val stamp get() = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date())
+    private fun meta(e: Elm327) = mapOf("protocol" to e.protocol, "adapter" to adapterVersion,
+        "device" to "${Build.MANUFACTURER} ${Build.MODEL}", "android" to Build.VERSION.RELEASE)
+
+    /**
+     * Abre uma sessao em disco antes de ler qualquer coisa e garante (finally) que ela seja fechada e
+     * exportada, mesmo se a comunicacao cair no meio.
+     */
+    private fun record(e: Elm327, kind: String, cols: List<Column>, body: (Session) -> Unit) {
+        val s = store.start(kind, cols, meta(e))
+        current = s
+        var reason = "parado pelo usuário"
+        var complete = true
+        try {
+            body(s)
+        } catch (ex: Exception) {
+            complete = false
+            reason = if (ex is IOException) "conexão Bluetooth perdida: ${ex.message}" else "erro: ${ex.message}"
+            s.event(if (ex is IOException) "DISCONNECT" else "ERROR", ex.toString())
+            print("Erro: ${ex.message}. As leituras até aqui foram salvas.")
+        } finally {
+            s.close(reason, complete)
+            current = null
+            export(s.dir)
+        }
+    }
+
+    /** Grava uma leitura na sessao e na celula da linha; queda do Bluetooth interrompe a gravacao. */
+    private fun take(s: Session, cells: MutableMap<String, Cell>, id: String, unit: String, q: QueryResult, value: Any?) {
+        s.sample(id, unit, q.status, value, q)
+        cells[id] = Cell(value, q.status)
+        if (q.status == QueryStatus.TRANSPORT_ERROR) throw IOException(q.error ?: "Bluetooth")
+    }
 
     private fun live(e: Elm327) {
         show("Buscando sensores suportados...")
         val pids = Obd.supportedPids(e).filter { it in Obd.PIDS || it == 0x03 }
-        val csv = StringBuilder("hora;bateria_V;" + pids.joinToString(";") { Obd.PIDS[it]?.name ?: "01%02X".format(it) } + "\n")
-        while (running) {
-            val t0 = System.currentTimeMillis()
-            val v = e.batteryVoltage()
-            val sb = StringBuilder("AO VIVO  (toque PARAR para terminar)\n\n")
-            sb.append("%-24s %s V\n".format("Tensão bateria", v ?: "?"))
-            val row = mutableListOf(stamp, (v ?: "").toString())
-            for (p in pids) {
-                if (!running) break
-                val r = Obd.readPid(e, p)
-                row.add(r?.let { Obd.fmt(it.value) } ?: "")
-                if (r != null) sb.append("%-24s %s %s\n".format(r.name, Obd.fmt(r.value), r.unit))
-            }
-            csv.append(row.joinToString(";")).append("\n")
-            sb.append("\nciclo: ${System.currentTimeMillis() - t0} ms")
-            show(sb.toString())
+        val cols = listOf(Column("tensao_adaptador", "Tensão adaptador ATRV", "V")) + pids.map {
+            Column("pid_01%02X".format(it), Obd.PIDS[it]?.name ?: "Sistema combustivel", Obd.PIDS[it]?.unit ?: "")
         }
-        keepCsv("aovivo", csv.toString())
+        record(e, "aovivo", cols) { s ->
+            while (running) {
+                val t0 = System.currentTimeMillis()
+                val wall = s.wallMs(); val ms = s.elapsedMs()
+                val cells = LinkedHashMap<String, Cell>()
+                val sb = StringBuilder("AO VIVO  (toque PARAR para terminar)\n\n")
+                try {
+                    val (vq, v) = e.adapterVoltage()
+                    take(s, cells, "tensao_adaptador", "V", vq, v)
+                    sb.append("%-24s %s V\n".format("Tensão bateria", v ?: vq.status.name))
+                    for (p in pids) {
+                        if (!running) break
+                        val r = Obd.queryPid(e, p)
+                        take(s, cells, "pid_01%02X".format(p), r.reading?.unit ?: "", r.query, r.reading?.value)
+                        val name = Obd.PIDS[p]?.name ?: "Sistema combustivel"
+                        sb.append("%-24s %s %s\n".format(name, r.reading?.let { Obd.fmt(it.value) } ?: r.status.name, r.reading?.unit ?: ""))
+                    }
+                } finally {
+                    s.row(cells, wall, ms)
+                }
+                sb.append("\nciclo: ${System.currentTimeMillis() - t0} ms")
+                show(sb.toString())
+            }
+        }
     }
 
     private fun crank(e: Elm327) {
         show("Preparando modo partida...")
-        val extra = mutableListOf<String>()
-        if (e.isCan) {
-            Obd.selectRenault(e)
-            for (did in RenaultDuster.CRANK_DIDS) if (Obd.readRenault(e, did) != null) extra.add(did)
+        val found = CrankCapture.discover(e)
+        val dids = found.filter { it.status == QueryStatus.OK }.map { it.did }
+        found.firstOrNull { it.status == QueryStatus.TRANSPORT_ERROR }?.let { throw IOException(it.query.error ?: "Bluetooth") }
+        val s = store.start("partida", CrankCapture.columns(dids), meta(e))
+        CrankCapture.logDiscovery(s, found)
+        current = s
+        val extraNames = dids.flatMap { d -> RenaultDuster.BY_DID[d].orEmpty().map { it.name } }
+        show("MODO PARTIDA (gravando em disco)\nCom a chave ligada e o motor parado:\n" +
+            "1. Toque em \"Marcar giro\" no momento em que girar a chave.\n" +
+            "2. Toque em \"Marcar giro\" de novo quando soltar a chave.\n3. Toque PARAR quando terminar.\n" +
+            (if (extraNames.isEmpty()) "" else "Sinais Renault: ${extraNames.joinToString(", ")}\n") + "\n")
+        val report = try {
+            CrankCapture(e, s, dids).run({ running }) { print(it) }
+        } finally {
+            current = null
         }
-        val extraNames = extra.flatMap { d -> RenaultDuster.BY_DID[d].orEmpty().map { it.name } }
-        show("MODO PARTIDA\nCom a chave ligada e o motor parado, dê a partida agora.\nToque PARAR quando terminar.\n" +
-            (if (extra.isEmpty()) "" else "Sinais Renault: ${extraNames.joinToString(", ")}\n") + "\n")
-        val csv = StringBuilder("hora;bateria_V;rpm;temp_agua_C;temp_ar_C" +
-            extraNames.joinToString("") { ";$it" } + "\n")
-        var maxRpm = 0.0; var minV = 99.0; var n = 0
-        val syncSeen = mutableSetOf<String>()
-        var lossFirst: Double? = null; var lossLast: Double? = null
-        while (running) {
-            val v = e.batteryVoltage()
-            val vals = listOf(0x0C, 0x05, 0x0F).map { Obd.readPid(e, it)?.value }
-            val ext = mutableListOf<Pair<RSig, Double>>()
-            for (did in extra) { if (!running) break; Obd.readRenault(e, did)?.let { ext.addAll(it) } }
-            val t = stamp
-            csv.append("$t;${v ?: ""};" + vals.joinToString(";") { it?.let(Obd::fmt) ?: "" } +
-                ext.joinToString("") { ";" + Obd.fmt(it.second) } + "\n")
-            n++
-            if (v != null) minV = minOf(minV, v)
-            (vals[0] as? Double)?.let { maxRpm = maxOf(maxRpm, it) }
-            for ((sig, x) in ext) {
-                if (sig.did == "2016" || sig.did == "2014") syncSeen.add("${sig.name}=${Obd.fmt(x)}")
-                if (sig.did == "2162") { if (lossFirst == null) lossFirst = x; lossLast = x }
-            }
-            print("$t  bat ${v ?: "?"}V  rpm ${vals[0]?.let(Obd::fmt) ?: "-"}  água ${vals[1]?.let(Obd::fmt) ?: "-"}  ar ${vals[2]?.let(Obd::fmt) ?: "-"}" +
-                ext.joinToString("") { "\n   ${it.first.name}: ${Obd.fmt(it.second)} ${it.first.unit}" })
-        }
-        print("\nResumo: $n leituras, tensão mínima ${if (minV < 99) minV else "?"} V, rpm máximo ${Obd.fmt(maxRpm)}.")
-        if (n > 0 && maxRpm == 0.0) print("RPM ficou em 0: a central NÃO viu o motor girar -> sensor de rotação, chicote ou conector.")
-        else if (maxRpm in 1.0..399.0) print("A central viu o motor girar e ele não pegou -> sinal de rotação OK; suspeitar de combustível ou ignição.")
-        if (minV < 9.6) print("Tensão caiu abaixo de 9,6 V: bateria/cabos fracos podem atrapalhar a partida.")
-        if (syncSeen.isNotEmpty()) print("Estados de sincronismo vistos: ${syncSeen.joinToString(", ")}")
-        val lf = lossFirst; val ll = lossLast
-        if (lf != null && ll != null && ll > lf) print("O contador de perdas de sincronismo AUMENTOU (${Obd.fmt(lf)} -> ${Obd.fmt(ll)}): a central perdeu o sinal de rotação/fase durante a partida.")
-        keepCsv("partida", csv.toString())
+        print("")
+        report.summary().forEach(::print)
+        export(s.dir)
     }
 
     private fun renault(e: Elm327) {
@@ -282,31 +336,39 @@ class MainActivity : Activity() {
         val ok = mutableListOf<String>()
         for (did in RenaultDuster.BY_DID.keys) {
             if (!running) return
-            if (Obd.readRenault(e, did) != null) ok.add(did)
+            val r = Obd.queryRenault(e, did)
+            if (r.status == QueryStatus.TRANSPORT_ERROR) throw IOException(r.query.error ?: "Bluetooth")
+            if (r.status == QueryStatus.OK) ok.add(did)
         }
         print("${ok.size} de ${RenaultDuster.BY_DID.size} comandos responderam.")
         if (ok.isEmpty()) { print("A central do seu carro não respondeu a esses comandos."); return }
-        val names = ok.flatMap { d -> RenaultDuster.BY_DID[d].orEmpty().map { "${it.name} (${it.unit})" } }
-        val csv = StringBuilder("hora;" + names.joinToString(";") + "\n")
-        while (running) {
-            val t0 = System.currentTimeMillis()
-            val sb = StringBuilder("RENAULT - INJEÇÃO (toque PARAR para terminar)\n\n")
-            val row = mutableListOf(stamp)
-            for (did in ok) {
-                if (!running) break
-                val r = Obd.readRenault(e, did)
-                val sigs = RenaultDuster.BY_DID[did].orEmpty()
-                for (sig in sigs) {
-                    val x = r?.firstOrNull { it.first === sig }?.second
-                    row.add(x?.let(Obd::fmt) ?: "")
-                    sb.append("%-34s %s %s\n".format(sig.name, x?.let(Obd::fmt) ?: "-", sig.unit))
+        val sigs = ok.flatMap { RenaultDuster.BY_DID[it].orEmpty() }
+        record(e, "renault", sigs.map { Column(CrankCapture.sigId(it), it.name, it.unit) }) { s ->
+            while (running) {
+                val t0 = System.currentTimeMillis()
+                val wall = s.wallMs(); val ms = s.elapsedMs()
+                val cells = LinkedHashMap<String, Cell>()
+                val sb = StringBuilder("RENAULT - INJEÇÃO (toque PARAR para terminar)\n\n")
+                try {
+                    for (did in ok) {
+                        if (!running) break
+                        val r = Obd.queryRenault(e, did)
+                        for (sig in RenaultDuster.BY_DID[did].orEmpty()) {
+                            val x = r.values[sig]
+                            val st = r.statusOf(sig)
+                            s.sample(CrankCapture.sigId(sig), sig.unit, st, x, r.query)
+                            cells[CrankCapture.sigId(sig)] = Cell(x, st)
+                            sb.append("%-34s %s %s\n".format(sig.name, x?.let(Obd::fmt) ?: st.name, sig.unit))
+                        }
+                        if (r.status == QueryStatus.TRANSPORT_ERROR) throw IOException(r.query.error ?: "Bluetooth")
+                    }
+                } finally {
+                    s.row(cells, wall, ms)
                 }
+                sb.append("\nciclo: ${System.currentTimeMillis() - t0} ms\nDados: OBDb (CC BY-SA 4.0)")
+                show(sb.toString())
             }
-            csv.append(row.joinToString(";")).append("\n")
-            sb.append("\nciclo: ${System.currentTimeMillis() - t0} ms\nDados: OBDb (CC BY-SA 4.0)")
-            show(sb.toString())
         }
-        keepCsv("renault", csv.toString())
     }
 
     private fun modules(e: Elm327) {
@@ -342,37 +404,56 @@ class MainActivity : Activity() {
         if (e.protocol.isEmpty()) print("Aviso: protocolo não detectado.")
     }
 
-    // ---------------------------------------------------------------- CSV
-    private fun keepCsv(prefix: String, content: String) {
-        lastCsv = content
-        lastCsvName = "carscan_${prefix}_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())}.csv"
-        ui { saveCsv() }
+    // ---------------------------------------------------------------- Exportacao
+    /**
+     * Copia os arquivos da sessao (ja gravados na area privada do app) para Downloads/CarScan/<sessao>/.
+     * Se falhar, a sessao continua guardada e fica pendente para o botao Salvar CSV.
+     */
+    private fun export(dir: File): Boolean {
+        lastSession = dir
+        return try {
+            val files = Session.FILES.map { File(dir, it) }.filter { it.exists() }
+            if (Build.VERSION.SDK_INT >= 29) {
+                for (f in files) {
+                    val cv = ContentValues().apply {
+                        put(MediaStore.MediaColumns.DISPLAY_NAME, f.name)
+                        put(MediaStore.MediaColumns.MIME_TYPE, if (f.name.endsWith(".csv")) "text/csv" else "text/plain")
+                        put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/CarScan/" + dir.name)
+                    }
+                    val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv)
+                        ?: throw IOException("sem acesso a Downloads")
+                    contentResolver.openOutputStream(uri)!!.use { out -> f.inputStream().use { it.copyTo(out) } }
+                }
+                print("Gravação salva em Downloads/CarScan/${dir.name}/")
+            } else {
+                val dest = File(getExternalFilesDir(null), "CarScan/${dir.name}").apply { mkdirs() }
+                for (f in files) f.copyTo(File(dest, f.name), overwrite = true)
+                print("Gravação salva em ${dest.absolutePath}")
+            }
+            synchronized(pending) { pending.remove(dir) }
+            runCatching { store.markExported(dir) }
+            true
+        } catch (ex: Exception) {
+            synchronized(pending) { pending.add(dir) }
+            print("Não exportou (${ex.message}). A gravação continua guardada no app; toque em Salvar CSV para tentar de novo.")
+            false
+        }
     }
 
     private fun saveCsv() {
-        val content = lastCsv ?: run { print("Nenhuma gravação ainda (use Ao vivo ou Partida)."); return }
-        val name = lastCsvName ?: "carscan.csv"
-        try {
-            if (Build.VERSION.SDK_INT >= 29) {
-                val cv = ContentValues().apply {
-                    put(MediaStore.MediaColumns.DISPLAY_NAME, name)
-                    put(MediaStore.MediaColumns.MIME_TYPE, "text/csv")
-                    put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/CarScan")
+        val dirs = synchronized(pending) { pending.toList() }.ifEmpty { listOfNotNull(lastSession) }
+        if (dirs.isEmpty()) { print("Nenhuma gravação ainda (use Ao vivo, Partida ou Renault)."); return }
+        Thread {
+            for (d in dirs) {
+                if (!export(d)) {
+                    val content = File(d, "dados.csv").takeIf { it.exists() }?.readText() ?: continue
+                    ui {
+                        startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"; putExtra(Intent.EXTRA_TEXT, content); putExtra(Intent.EXTRA_SUBJECT, d.name)
+                        }, "Enviar CSV"))
+                    }
                 }
-                val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv)!!
-                contentResolver.openOutputStream(uri)!!.use { it.write(content.toByteArray()) }
-                print("CSV salvo em Downloads/CarScan/$name")
-            } else {
-                val f = File(getExternalFilesDir(null), name)
-                f.writeText(content)
-                print("CSV salvo em ${f.absolutePath}")
             }
-            lastCsv = null
-        } catch (ex: Exception) {
-            print("Não salvou o arquivo (${ex.message}). Compartilhando como texto.")
-            startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
-                type = "text/plain"; putExtra(Intent.EXTRA_TEXT, content); putExtra(Intent.EXTRA_SUBJECT, name)
-            }, "Enviar CSV"))
-        }
+        }.start()
     }
 }

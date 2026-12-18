@@ -18,9 +18,28 @@ e instale no celular (permita "instalar apps de fontes desconhecidas").
 | Freeze frame | Valores dos sensores no momento em que a falha foi gravada |
 | Ao vivo | Todos os sensores padrão em tempo real, com gravação em CSV |
 | Partida | Grava RPM, tensão, temperaturas e o sincronismo Renault enquanto você tenta dar a partida |
+| Marcar giro | No modo Partida: toque ao girar a chave e de novo ao soltar. Só dentro dessa marcação o app comenta a rotação |
 | Renault | Sinais específicos da injeção do Duster (serviço 22) |
 | Módulos | Procura ABS, airbag, UCH/imobilizador, painel etc. e lê as falhas de cada um |
-| Salvar CSV | Salva a última gravação em Downloads/CarScan |
+| Salvar CSV | Exporta de novo a última gravação (ou uma recuperada) para Downloads/CarScan |
+
+### Gravações
+
+Tudo é somente leitura no carro (exceto o botão "Apagar falhas", que pede confirmação). Cada gravação
+(Ao vivo, Partida, Renault) vai para disco a cada ciclo, numa pasta própria, e é copiada ao fim para
+`Downloads/CarScan/<data>_<modo>/`. Se o Bluetooth cair ou o app fechar no meio, o que já foi lido fica salvo;
+uma gravação interrompida é recuperada (marcada como incompleta) na próxima abertura do app.
+
+| Arquivo | Conteúdo |
+|---|---|
+| `dados.csv` | Uma linha por ciclo, colunas fixas: para cada sinal, o valor e o status da leitura |
+| `amostras.csv` | Uma linha por leitura: hora, tentativa, comando, status, valor, latência, erro e resposta bruta do ELM327 |
+| `eventos.csv` | Início/fim, tentativas marcadas, perda e retorno da resposta da ECU, desconexão, erros |
+| `sessao.properties` | Protocolo, adaptador, celular e status da gravação (COMPLETE ou INCOMPLETE) |
+
+Formato: separador vírgula, decimal com ponto, texto entre aspas quando necessário (independe do idioma do celular).
+Célula vazia nunca significa zero: o status ao lado diz o motivo (`NO_DATA`, `TIMEOUT`, `NEGATIVE_RESPONSE`
+com o código NRC, `BUS_ERROR`, `ADAPTER_ERROR`, `TRANSPORT_ERROR`, `PARSE_ERROR`, `UNEXPECTED_RESPONSE`, `NOT_SAMPLED`).
 
 ## Programa para computador
 
