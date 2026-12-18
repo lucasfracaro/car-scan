@@ -189,13 +189,13 @@ class QaTest {
                 "03" -> FakeElm.can("7E8", 0x43, 0x01, 0x03, 0x35)
                 "07" -> FakeElm.can("7E8", 0x47, 0x00)
                 "0101" -> FakeElm.can("7E8", 0x41, 0x01, 0x81, 0x07, 0x65, 0x00)
-                "010C" -> FakeElm.rpm(0.0)
+                "010C" -> FakeElm.rpm(800.0)  // falhas so com o motor funcionando estavel
                 else -> "NO DATA"
             }
         }
         val c = caps(emptyList())
-        val s = SessionStore(tmp.root).start("partida", CrankProfile.columns(c))
-        CrankCapture(elm, s, c, FAST, dtcSnapshots = true).run(untilRows(s, 12))
+        val s = SessionStore(tmp.root, StepClock(200)).start("partida", CrankProfile.columns(c))
+        CrankCapture(elm, s, c, FAST, dtcSnapshots = true).run(untilRows(s, 60))
         val rows = csv(s.dir, "falhas.csv").drop(1)
         assertTrue(rows.toString(), rows.any { it[2] == "inicio" && it[3] == "03" && it[4] == "7E8" && it[6] == "P0335" })
         assertTrue(rows.any { it[2] == "inicio" && it[3] == "0A" && it[5] == "NO_DATA" })

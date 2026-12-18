@@ -32,7 +32,7 @@ class V15Test {
         lateinit var rec: AutoRecorder
         rec = auto({ elm }, { enabled }, { s, _ -> session = s; enabled = false })
         assertEquals(AutoRecorder.Mark.Armed, rec.mark())
-        assertTrue(File(tmp.root, "sessions/marcas.csv").readText().contains("MARK_WITHOUT_RECORDING"))
+        assertTrue(File(tmp.root, "sessions/marcas.csv").readText().contains("MARK_START"))
         rec.runLoop()
         val s = session!!
         val ev = events(s.dir)

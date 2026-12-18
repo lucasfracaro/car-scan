@@ -125,12 +125,14 @@ def recover(store):
 
 class AttemptKeys:
     """Le o teclado numa thread: Enter liga/desliga a marcacao de tentativa; ao fechar pergunta se pegou.
-    No automatico sem gravacao em andamento, Enter arma a marcacao (abre a gravacao na hora)."""
+    Com recorder (automatico), a marcacao passa pelo gravador: sem gravacao em andamento, o primeiro Enter arma
+    (abre a gravacao na hora) e o segundo encerra a janela marcada; o resultado vai para a gravacao certa pela
+    chave da tentativa. Enter vazio com resultado pendente marca uma nova tentativa (a sem resposta fica protegida)."""
 
-    def __init__(self, get_session, arm=None):
+    def __init__(self, get_session, recorder=None):
         self.get_session = get_session
-        self.arm = arm
-        self.pending = None   # (sessao, tentativa) aguardando o resultado, mesmo depois do fim da gravacao
+        self.recorder = recorder
+        self.pending = None   # (destino, chave/tentativa, nome) aguardando o resultado, mesmo depois do fim da gravacao
         self.thread = threading.Thread(target=self._loop, daemon=True)
 
     def start(self):
@@ -145,32 +147,41 @@ class AttemptKeys:
                 return
             if not line:
                 return
-            ans = line.strip().lower()
-            if self.pending:
-                o = {"p": Outcome.STARTED, "n": Outcome.NOT_STARTED, "i": Outcome.INCONCLUSIVE}.get(ans[:1])
-                if o is None:
-                    print("Responda p (pegou), n (não pegou) ou i (inconclusivo) e Enter.")
-                    continue
-                ps, aid = self.pending
-                ps.set_outcome(aid, o)
-                print(f">>> Tentativa {aid}: {o}")
-                self.pending = None
-                continue
-            s = self.get_session()
-            if s is None or s.closed:
-                if self.arm:
-                    self.arm()
-                    print(">>> PARTIDA MARCADA sem gravação em andamento: a gravação começa já (ou na próxima conexão). "
-                          "Enter de novo ao soltar a chave.")
-                continue
-            aid = s.toggle_attempt()
-            if aid:
-                print(f">>> GIRO MARCADO ({aid}). Enter de novo ao soltar a chave.")
+            self.handle(line.strip().lower())
+
+    def handle(self, ans):
+        if self.pending and ans:
+            o = {"p": Outcome.STARTED, "n": Outcome.NOT_STARTED, "i": Outcome.INCONCLUSIVE}.get(ans[:1])
+            if o is None:
+                print("Responda p (pegou), n (não pegou) ou i (inconclusivo) e Enter (Enter vazio marca nova partida).")
+                return
+            target, key, name = self.pending
+            saved = target.set_outcome(key, o)
+            print(f">>> Tentativa {name}: {o}" + ("" if saved else " (NÃO gravado: gravação não encontrada)"))
+            self.pending = None
+            return
+        if self.recorder is not None:
+            kind, name, key = self.recorder.mark()
+            if kind == "ARMED":
+                print(">>> PARTIDA MARCADA sem gravação em andamento: a gravação começa já (ou na próxima conexão). "
+                      "Enter de novo ao soltar a chave.")
+            elif kind == "STARTED":
+                print(f">>> GIRO MARCADO ({name}). Enter de novo ao soltar a chave.")
             else:
-                last = s.last_attempt
-                if last:
-                    self.pending = (s, last.id)
-                print(">>> Fim da marcação. O motor pegou? p = pegou, n = não pegou, i = inconclusivo (Enter)")
+                self.pending = (self.recorder, key, name)
+                print(f">>> Fim da marcação ({name}). O motor pegou? p = pegou, n = não pegou, i = inconclusivo (Enter)")
+            return
+        s = self.get_session()
+        if s is None or s.closed:
+            return
+        aid = s.toggle_attempt()
+        if aid:
+            print(f">>> GIRO MARCADO ({aid}). Enter de novo ao soltar a chave.")
+        else:
+            last = s.last_attempt
+            if last:
+                self.pending = (s, last.id, last.id)
+            print(">>> Fim da marcação. O motor pegou? p = pegou, n = não pegou, i = inconclusivo (Enter)")
 
 
 def take(s, cells, cid, unit, q, value):
@@ -556,7 +567,7 @@ def cmd_auto(args):
                                          "device": platform.node(), "programa": "desktop"},
                            on_report=lambda s, r: print("\n".join(r.summary()) + f"\nGravado em {s.dir}\n"),
                            on_cycle=print if args.verbose else (lambda t: None))
-        AttemptKeys(lambda: rec.current, rec.mark).start()
+        AttemptKeys(lambda: rec.current, rec).start()
         try:
             rec.run_loop()
         finally:

@@ -200,11 +200,11 @@ class QaTest(TmpCase):
 
     def test_q22_dtc_snapshot_is_saved_per_module_without_clearing(self):
         table = {"03": can("7E8", 0x43, 0x01, 0x03, 0x35), "07": can("7E8", 0x47, 0x00),
-                 "0101": can("7E8", 0x41, 0x01, 0x81, 0x07, 0x65, 0x00), "010C": rpm(0)}
+                 "0101": can("7E8", 0x41, 0x01, 0x81, 0x07, 0x65, 0x00), "010C": rpm(800)}  # falhas so com motor estavel
         fake, elm = connected_elm(lambda c: table.get(c, "NO DATA"))
         c = caps([])
-        s = SessionStore(self.tmp).start("partida", crank.columns(c))
-        CrankCapture(elm, s, c, FAST, dtc_snapshots=True).run(until_rows(s, 12))
+        s = SessionStore(self.tmp, StepClock(200)).start("partida", crank.columns(c))
+        CrankCapture(elm, s, c, FAST, dtc_snapshots=True).run(until_rows(s, 60))
         rows = parse_csv(os.path.join(s.dir, "falhas.csv"))[1:]
         self.assertTrue(any(r[2] == "inicio" and r[3] == "03" and r[4] == "7E8" and r[6] == "P0335" for r in rows), rows)
         self.assertTrue(any(r[2] == "inicio" and r[3] == "0A" and r[5] == "NO_DATA" for r in rows))

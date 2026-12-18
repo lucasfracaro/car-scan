@@ -302,15 +302,45 @@ class Elm327:
         v = version.strip()
         self.id_text = v if len(v) >= 4 and ID_REGEX.search(v.upper()) else None
         first = self.send("0100", 10000)
-        dpn = "".join(self.send("ATDPN")).upper().strip()
-        self.protocol = dpn[1:] if len(dpn) == 2 and dpn[0] == "A" else dpn
-        self.is_can = self.protocol in ("6", "7", "8", "9", "A", "B", "C")
+        self._read_protocol()
         ok = [(k, d) for k, d in sorted(self.parse(first).items(), key=lambda kv: (kv[0] != "7E8", kv[0]))
               if len(d) >= 6 and d[0] == 0x41 and d[1] == 0x00]
         self.ecu_responded = bool(ok)
         self.ecu_signature = f"{ok[0][0]}:" + "".join(f"{b:02X}" for b in ok[0][1][:6]) if ok else ""
         self.init_issues = issues
         return version, first
+
+    @property
+    def protocol_detected(self):
+        """True quando o ATDPN informou um protocolo de fato (com a ECU desligada no init o adaptador fica em "A0")."""
+        p = self.protocol
+        return len(p) == 1 and p != "0" and p in "123456789ABC"
+
+    def _read_protocol(self):
+        dpn = "".join(self.send("ATDPN")).upper().strip()
+        self.protocol = dpn[1:] if len(dpn) == 2 and dpn[0] == "A" else dpn
+        self.is_can = self.protocol in ("6", "7", "8", "9", "A", "B", "C")
+
+    def refresh_protocol(self):
+        """Rele o protocolo com ATDPN (so leitura) quando a central acorda depois do init. Devolve a mudanca
+        ("0 -> 6") ou None."""
+        before = self.protocol
+        self._read_protocol()
+        return f"{before} -> {self.protocol}" if self.protocol != before else None
+
+    def update_signature(self, q):
+        """Atualiza a identificacao da ECU com uma resposta valida ao 0100. Devolve a mudanca ou None."""
+        ok = [(k, d) for k, d in sorted(q.responses.items(), key=lambda kv: (kv[0] != "7E8", kv[0]))
+              if len(d) >= 6 and d[0] == 0x41 and d[1] == 0x00]
+        if not ok:
+            return None
+        sig = f"{ok[0][0]}:" + "".join(f"{b:02X}" for b in ok[0][1][:6])
+        self.ecu_responded = True
+        if sig == self.ecu_signature:
+            return None
+        before = self.ecu_signature or "desconhecida"
+        self.ecu_signature = sig
+        return f"{before} -> {sig}"
 
     def protocol_name(self):
         return " ".join(self.send("ATDP"))

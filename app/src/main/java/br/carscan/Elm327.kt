@@ -255,15 +255,45 @@ class Elm327(
         val version = send("ATI").joinToString(" ")
         idText = version.trim().takeIf { it.length >= 4 && ID_REGEX.containsMatchIn(it.uppercase()) }
         val first = send("0100", 10000)
-        val dpn = send("ATDPN").joinToString("").uppercase().trim()
-        protocol = if (dpn.length == 2 && dpn[0] == 'A') dpn.substring(1) else dpn
-        isCan = protocol in setOf("6", "7", "8", "9", "A", "B", "C")
+        readProtocol()
         val firstOk = parse(first).entries.sortedBy { if (it.key == "7E8") "" else it.key }
             .firstOrNull { it.value.size >= 6 && it.value[0] == 0x41 && it.value[1] == 0x00 }
         ecuResponded = firstOk != null
         ecuSignature = firstOk?.let { (k, v) -> k + ":" + v.take(6).joinToString("") { "%02X".format(it) } } ?: ""
         initIssues = issues
         return version to first
+    }
+
+    /** true quando o ATDPN informou um protocolo de fato (com a ECU desligada no init o adaptador fica em "A0"). */
+    val protocolDetected: Boolean get() = protocol.length == 1 && protocol != "0" && protocol[0] in "123456789ABC"
+
+    private fun readProtocol() {
+        val dpn = send("ATDPN").joinToString("").uppercase().trim()
+        protocol = if (dpn.length == 2 && dpn[0] == 'A') dpn.substring(1) else dpn
+        isCan = protocol in setOf("6", "7", "8", "9", "A", "B", "C")
+    }
+
+    /**
+     * Rele o protocolo com ATDPN (so leitura) quando a central acorda depois do init: com a ignicao desligada no init,
+     * o protocolo fica desconhecido e as respostas seriam interpretadas no formato errado. Devolve a mudanca
+     * ("0 -> 6") ou null se nada mudou.
+     */
+    fun refreshProtocol(): String? {
+        val before = protocol
+        readProtocol()
+        return if (protocol != before) "$before -> $protocol" else null
+    }
+
+    /** Atualiza a identificacao da ECU com uma resposta valida ao 0100. Devolve a mudanca ou null. */
+    fun updateSignature(q: QueryResult): String? {
+        val ok = q.responses.entries.sortedBy { if (it.key == "7E8") "" else it.key }
+            .firstOrNull { it.value.size >= 6 && it.value[0] == 0x41 && it.value[1] == 0x00 } ?: return null
+        val sig = ok.key + ":" + ok.value.take(6).joinToString("") { "%02X".format(it) }
+        ecuResponded = true
+        if (sig == ecuSignature) return null
+        val before = ecuSignature.ifEmpty { "desconhecida" }
+        ecuSignature = sig
+        return "$before -> $sig"
     }
 
     fun protocolName(): String = send("ATDP").joinToString(" ")

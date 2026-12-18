@@ -197,6 +197,9 @@ class CrankCapture:
         self.sleep = sleep or (lambda ms: time.sleep(ms / 1000))
         self.full = full
         self.dtc_snapshots = dtc_snapshots
+        # DIDs da preparacao suspensos: a reconexao achou outra ECU (identificacao diferente da preparacao)
+        self.dids_suspended = False
+        self._last_protocol_check = None
         lean_caps = replace(caps, dids=[d for d in caps.dids if d in _crank_dids()])
         self.lean = channels(lean_caps, False)
         self.full_channels = channels(caps, True) if full else self.lean
@@ -239,6 +242,8 @@ class CrankCapture:
         """Canal mais atrasado; o ainda nao lido conta como lido um periodo antes do inicio (sem furar a fila)."""
         best, best_score = None, 1.0
         for ch in chs:
+            if self.dids_suspended and ch.did is not None:
+                continue
             p = self._effective_period(ch)
             last = self.state[ch.key].last_ms
             if last is None:
@@ -364,6 +369,7 @@ class CrankCapture:
             return
         if status in (QueryStatus.PARSE_ERROR, QueryStatus.UNEXPECTED_RESPONSE):
             self.timeouts = 0
+            self._check_protocol(now)
             if not self.rpm_unavailable_logged:
                 self.rpm_unavailable_logged = True
                 self.session.event("RPM_UNAVAILABLE", f"resposta inválida ao 010C ({status}): não prova que a ECU está ativa nem parada")
@@ -389,6 +395,8 @@ class CrankCapture:
                 return
             if kind in (obd.INVALID, obd.ADAPTER):
                 self.no_answer = 0
+                if kind == obd.INVALID:
+                    self._check_protocol(now)
                 self.session.event("ECU_PROBE", f"0100 {p.status} [{p.raw}]: confirmação inconclusiva, silêncio não declarado")
                 return
             alive, atrv = self._adapter_alive()
@@ -404,6 +412,24 @@ class CrankCapture:
         a = self.session.attempt_id
         if self.silent and a is not None and a not in self.lost_confirmed:
             self._lost_during_attempt(a, status)
+
+    def _check_protocol(self, now):
+        """Com o protocolo desconhecido (adaptador iniciado com a ignicao desligada), resposta ilegivel pode ser a
+        central acordando num formato que o programa ainda nao espera: rele o ATDPN (no maximo 1 vez por segundo)."""
+        if self.elm.protocol_detected:
+            return
+        if self._last_protocol_check is not None and now - self._last_protocol_check < 1000:
+            return
+        self._last_protocol_check = now
+        try:
+            change = self.elm.refresh_protocol()
+        except OSError as e:
+            raise _TransportLost(str(e))
+        if change:
+            self.rpm_unavailable_logged = False
+            self.session.event("PROTOCOL_DETECTED", f"protocolo {change} (ATDPN) depois de a central acordar; "
+                               "leituras anteriores no formato antigo")
+            self.session.put_meta({"protocol": self.elm.protocol})
 
     def _end_silence(self, now, why):
         self.silent = False
@@ -451,7 +477,12 @@ class CrankCapture:
 
     def _dtc_step(self):
         """Uma consulta de falhas por ciclo, so com a ECU respondendo e fora de tentativa."""
-        if not self.dtc_jobs or self.silent or self.session.attempt_id is not None or self.ok_streak < self.timing.dtc_after_ok_cycles:
+        # so com o motor funcionando estavel: com a chave ligada e o motor parado, uma consulta de falhas poderia
+        # ocupar o adaptador bem no comeco do giro
+        now = self.session.elapsed_ms()
+        stable = self.stable_since is not None and now - self.stable_since >= 5000
+        if (not self.dtc_jobs or self.silent or self.session.attempt_id is not None
+                or self.ok_streak < self.timing.dtc_after_ok_cycles or not stable):
             return False
         job = self.dtc_jobs[0]
         mode = job.modes.pop(0)
@@ -551,6 +582,14 @@ class CrankCapture:
                 p = e.request("0100", self.timing.pid_timeout_ms, self.rx)
             except Exception:
                 p = None
+            ecu_change = e.update_signature(p) if p is not None and p.ok else None
+            if (self.caps.ecu and e.ecu_signature and e.ecu_signature != self.caps.ecu and self.caps.dids
+                    and not self.dids_suspended):
+                self.dids_suspended = True
+                self.session.event("ECU_CHANGED", f"identificação {e.ecu_signature} diferente da preparação ({self.caps.ecu}): "
+                                   "DIDs da preparação suspensos nesta gravação; RPM e tensão continuam")
+            elif ecu_change:
+                self.session.event("ECU_IDENTIFIED", f"identificação da ECU {ecu_change}")
             ecu = "respondeu ao 0100" if p is not None and p.ok else f"sem resposta ao 0100 ({p.status if p else None})"
             issues = f"; inicialização: {', '.join(e.init_issues)}" if e.init_issues else ""
             self.session.event("RECONNECTED", f"adaptador pronto; protocolo {e.protocol}; ECU {ecu}{issues}")

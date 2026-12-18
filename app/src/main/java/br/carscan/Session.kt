@@ -91,6 +91,7 @@ class Session internal constructor(
     private val events = writer("eventos.csv")
     private var attemptSeq = 0
     private val windows = mutableListOf<AttemptWindow>()
+    private var explicitProtection: String? = null
     var rows = 0
         private set
     var closed = false
@@ -229,21 +230,48 @@ class Session internal constructor(
      * e acrescentado ao eventos.csv e ao sessao.properties e o resumo e refeito.
      */
     @Synchronized
-    fun setOutcome(attempt: String, outcome: String) {
+    fun setOutcome(attempt: String, outcome: String): Boolean {
         val i = windows.indexOfLast { it.id == attempt }
-        if (i < 0) return
+        if (i < 0) return false
         windows[i] = windows[i].copy(outcome = outcome)
         val line = Csv.line(listOf(Csv.iso(clock.wallMs()), elapsedMs().toString(), "ATTEMPT_RESULT", attempt,
             outcome + if (closed) " (informado depois do fim da gravação)" else ""))
         if (!closed) {
             events.write(line); events.newLine(); flush()
-            return
+            return true
         }
         runCatching { File(dir, "eventos.csv").appendText(line + "\n") }
+        // relê o arquivo: a exportacao (SessionStore.markExported) pode te-lo mudado depois do fechamento
+        runCatching { File(dir, "sessao.properties").takeIf { it.exists() }?.inputStream()?.use { props.load(it) } }
         props["resultado_$attempt"] = outcome
-        if (outcome != Outcome.STARTED) props["protegida"] = props.getProperty("protegida") ?: "tentativa $attempt $outcome"
+        // a copia exportada nao tem este resultado: a limpeza volta a tratar a sessao como nao exportada
+        props.remove("exported")?.let { props["exportada_antes_do_resultado"] = it.toString() }
+        props.remove("protegida")
+        protection()?.let { props["protegida"] = it }
         runCatching { saveProps() }
         summaryProvider?.let { p -> runCatching { writeSummary(p()) } }
+        return true
+    }
+
+    /** Evento que pode chegar depois do fechamento (ex.: resultado de uma marcacao feita antes da gravacao). */
+    @Synchronized
+    fun note(type: String, details: String) {
+        if (!closed) { event(type, details); return }
+        runCatching { File(dir, "eventos.csv").appendText(Csv.line(listOf(Csv.iso(clock.wallMs()), elapsedMs().toString(), type, "", details)) + "\n") }
+    }
+
+    /**
+     * Motivo para a limpeza nao apagar a sessao: tentativa que nao pegou, inconclusiva ou SEM RESULTADO informado
+     * (a pane real pode acontecer sem ninguem responder a notificacao), gravacao incompleta ou protecao explicita
+     * (ex.: perda da ECU confirmada). Null quando todas as tentativas pegaram.
+     */
+    private fun protection(): String? {
+        explicitProtection?.let { return it }
+        windows.firstOrNull { it.outcome == Outcome.NOT_STARTED || it.outcome == Outcome.INCONCLUSIVE }
+            ?.let { return "tentativa ${it.id} ${it.outcome}" }
+        windows.firstOrNull { it.outcome == null }?.let { return "tentativa ${it.id} sem resultado informado" }
+        if (props.getProperty("incompleta") == "true") return "gravação incompleta"
+        return null
     }
 
     /** Acrescenta metadados em sessao.properties. */
@@ -256,6 +284,7 @@ class Session internal constructor(
     /** Marca a sessao como evidencia importante: a limpeza automatica nao apaga (ver [Retention]). */
     @Synchronized
     fun protect(reason: String) {
+        if (explicitProtection == null) explicitProtection = reason
         if (props.getProperty("protegida") == null) props["protegida"] = reason
         if (closed) runCatching { saveProps() }
     }
@@ -275,9 +304,8 @@ class Session internal constructor(
         if (closed) return
         attemptId?.let { event("ATTEMPT_ENDED", "fim da sessão"); endWindow(it); attemptId = null }
         for (w in windows) if (w.outcome != null) props["resultado_${w.id}"] = w.outcome
-        windows.firstOrNull { it.outcome == Outcome.NOT_STARTED || it.outcome == Outcome.INCONCLUSIVE }
-            ?.let { if (props.getProperty("protegida") == null) props["protegida"] = "tentativa ${it.id} ${it.outcome}" }
-        if (!complete && props.getProperty("protegida") == null) props["protegida"] = "gravação incompleta"
+        if (!complete) props["incompleta"] = "true"
+        if (props.getProperty("protegida") == null) protection()?.let { props["protegida"] = it }
         event("SESSION_END", reason)
         closed = true
         listOf(wide, long, events).forEach { runCatching { it.close() } }
