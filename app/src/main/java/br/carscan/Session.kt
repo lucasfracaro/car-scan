@@ -255,9 +255,14 @@ class Session internal constructor(
 
     /** Evento que pode chegar depois do fechamento (ex.: resultado de uma marcacao feita antes da gravacao). */
     @Synchronized
-    fun note(type: String, details: String) {
-        if (!closed) { event(type, details); return }
-        runCatching { File(dir, "eventos.csv").appendText(Csv.line(listOf(Csv.iso(clock.wallMs()), elapsedMs().toString(), type, "", details)) + "\n") }
+    fun note(type: String, details: String, meta: Map<String, String> = emptyMap()): Boolean {
+        if (!closed) { event(type, details); if (meta.isNotEmpty()) putMeta(meta); return true }
+        val ok = runCatching { File(dir, "eventos.csv").appendText(Csv.line(listOf(Csv.iso(clock.wallMs()), elapsedMs().toString(), type, "", details)) + "\n") }.isSuccess
+        // informacao nova depois do fechamento: a copia ja exportada fica desatualizada
+        runCatching { File(dir, "sessao.properties").takeIf { it.exists() }?.inputStream()?.use { props.load(it) } }
+        props.putAll(meta)
+        props.remove("exported")?.let { props["exportada_antes_do_resultado"] = it.toString() }
+        return runCatching { saveProps() }.isSuccess && ok
     }
 
     /**

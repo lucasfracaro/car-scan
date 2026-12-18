@@ -2,7 +2,8 @@ package br.carscan
 
 /**
  * Teste do adaptador. Somente comandos de leitura do proprio ELM327 (nada e gravado na memoria dele:
- * nao usa ATPP/AT@3/ATSP salvo) e um pedido OBD padrao (0100). Nao certifica originalidade: aponta sinais
+ * nao usa ATPP/AT@3/ATSP salvo), um pedido OBD padrao (0100) e, no fim, o ATLP (modo de economia, que nao
+ * grava nada: o adaptador acorda com o proximo comando e e reiniciado com ATZ). Nao certifica originalidade: aponta sinais
  * de clone e, principalmente, se o adaptador faz o que o app precisa.
  */
 object AdapterCheck {
@@ -21,6 +22,9 @@ object AdapterCheck {
 
     enum class Verdict { STN, CLONE_CERTAIN, CLONE_LIKELY, NO_CLONE_SIGNS, UNKNOWN }
 
+    /** Resultado do ATLP: nao reconhece, aceitou e voltou a responder, ou aceitou e nao voltou. */
+    enum class LowPower { NOT_SUPPORTED, ACCEPTED, NO_WAKE }
+
     data class Report(
         val idText: String,
         val version: String?,
@@ -34,6 +38,7 @@ object AdapterCheck {
         val latencySamples: Int = 0,
         /** Leitura do ATIGN (entrada IgnMon), so informativa. */
         val ignition: String? = null,
+        val lowPower: LowPower? = null,
     ) {
         val appCompatible: Boolean get() = needs.values.all { it }
 
@@ -54,6 +59,16 @@ object AdapterCheck {
                 out.add("Tempo de resposta do 0100: mediana $it ms, p95 ${latencyP95Ms ?: it} ms ($latencySamples pedidos)" +
                     if ((latencyP95Ms ?: it) > 300) " (lento; a partida terá menos leituras por segundo)" else "")
             }
+            when (lowPower) {
+                LowPower.NOT_SUPPORTED -> out.add("Modo de economia (ATLP): não reconhece. Este adaptador não dorme por comando; " +
+                    "com o carro parado por dias, tire-o da tomada ou use um extensor OBD com botão.")
+                LowPower.ACCEPTED -> out.add("Modo de economia (ATLP): aceitou e voltou a responder depois. O comando não grava nada. " +
+                    "Se a luz apagou por uns 2 s durante o teste, o chip dorme de verdade; o módulo Bluetooth costuma continuar " +
+                    "ligado, então a economia na bateria do carro é pequena.")
+                LowPower.NO_WAKE -> out.add("Modo de economia (ATLP): aceitou, mas não voltou a responder. Tire e recoloque o " +
+                    "adaptador antes de usar (nada foi gravado nele).")
+                null -> {}
+            }
             ignition?.let { out.add("ATIGN (entrada de ignição do adaptador): $it. Só informativo: muitos adaptadores não ligam esse pino à chave; confira com a chave desligada e ligada antes de confiar.") }
             return out
         }
@@ -66,7 +81,26 @@ object AdapterCheck {
 
     private fun accepted(elm: Elm327, cmd: String) = runCatching { accepted(elm.exchange(cmd, 1000)) }.getOrDefault(false)
 
-    fun run(elm: Elm327): Report {
+    /** [lpWaitMs]: quanto esperar depois do ATLP (o chip entra no modo de economia ~1 s depois do OK). */
+    fun run(elm: Elm327, lpWaitMs: Long = 2500): Report = checks(elm).copy(lowPower = lowPower(elm, lpWaitMs))
+
+    /**
+     * ATLP por ultimo (depois de tudo o que o app precisa): nao grava nada. Depois da espera, o ATZ acorda e
+     * reinicia o adaptador (o modo de economia desfaz as configuracoes da sessao), e o ATRV confere que ele voltou.
+     */
+    private fun lowPower(elm: Elm327, waitMs: Long): LowPower? = runCatching {
+        val ex = elm.exchange("ATLP", 1000)
+        if (!accepted(ex) || ex.lines.none { it.trim().uppercase() == "OK" }) return@runCatching LowPower.NOT_SUPPORTED
+        Thread.sleep(waitMs)
+        runCatching { elm.init() }
+        if (elm.adapterVoltage().first.ok) LowPower.ACCEPTED else {
+            // o primeiro byte pode so acordar o chip: mais uma tentativa
+            runCatching { elm.init() }
+            if (elm.adapterVoltage().first.ok) LowPower.ACCEPTED else LowPower.NO_WAKE
+        }
+    }.getOrNull()
+
+    private fun checks(elm: Elm327): Report {
         val id = elm.send("ATI", 2000).joinToString(" ").trim()
         val findings = mutableListOf<String>()
         val sti = elm.exchange("STI", 1000)

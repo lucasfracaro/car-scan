@@ -39,7 +39,7 @@ class _PreMark:
     def __init__(self, key, ns, wall_ms):
         self.key, self.ns, self.wall_ms = key, ns, wall_ms
         self.end_ns = self.end_wall_ms = None
-        self.session = self.attempt = None
+        self.session = self.attempt = self.outcome = None
 
 
 class AutoRecorder:
@@ -106,8 +106,14 @@ class AutoRecorder:
                 if new:
                     f.write(csv_line(["hora", "evento", "marca", "detalhes"]) + "\n")
                 f.write(csv_line([iso(int(time.time() * 1000)), event, key, details]) + "\n")
+            return True
         except OSError:
-            pass
+            return False
+
+    def _meta_key(self, s, m):
+        """Prefixo em sessao.properties da marcacao feita antes da gravacao (marca_antes_1, _2...)."""
+        same = [x for x in self.pre_marks if x.session is s and x.attempt is None]
+        return f"marca_antes_{same.index(m) + 1}"
 
     def set_outcome(self, key, outcome):
         """Resultado pela chave de mark() (mesmo depois do fim da gravacao, e nunca em outra sessao com o mesmo
@@ -115,13 +121,16 @@ class AutoRecorder:
         with self._lock:
             for m in self.pre_marks:
                 if m.key == key:
-                    self._journal("MARK_RESULT", key, outcome)
+                    journaled = self._journal("MARK_RESULT", key, outcome)
                     if m.session is None:
-                        return True
+                        # a gravacao ainda nao abriu: o resultado vai com a marcacao para a sessao quando ela abrir
+                        m.outcome = outcome
+                        return journaled
                     if m.attempt:
                         return m.session.set_outcome(m.attempt, outcome)
-                    m.session.note("MARK_RESULT", f"resultado da partida marcada antes da gravação ({m.key}): {outcome}")
-                    return True
+                    m.outcome = outcome
+                    return m.session.note("MARK_RESULT", f"resultado da partida marcada antes da gravação ({m.key}): {outcome}",
+                                          {f"{self._meta_key(m.session, m)}_resultado": outcome})
             sid, _, attempt = key.rpartition("/")
             s = self.recent.get(sid)
             return bool(s and s.set_outcome(attempt, outcome))
@@ -154,6 +163,7 @@ class AutoRecorder:
                     if not aid:
                         continue
                     m.attempt = aid
+                    s.put_meta({f"inicio_real_{aid}": iso(m.wall_ms)})
                     s.event("ATTEMPT_MARKED_EARLY", f"tentativa marcada às {iso(m.wall_ms)}, {ago:.1f} s antes do início da "
                                                     f"gravação ({m.key}); o começo do giro pode não ter amostras")
                 else:
@@ -162,6 +172,12 @@ class AutoRecorder:
                             f"({(m.end_ns - m.ns) / 1e9:.1f} s, {m.key}), antes de a gravação abrir: sem leituras da ECU "
                             "nessa janela; não é RPM zero")
                     s.protect(f"partida marcada antes da gravação ({m.key})")
+                    k = self._meta_key(s, m)
+                    meta = {f"{k}_inicio": iso(m.wall_ms), f"{k}_fim": iso(m.end_wall_ms or m.wall_ms), f"{k}_marca": m.key}
+                    if m.outcome:
+                        meta[f"{k}_resultado"] = m.outcome
+                        s.event("MARK_RESULT", f"resultado informado antes de a gravação abrir ({m.key}): {m.outcome}")
+                    s.put_meta(meta)
 
     def _pause(self, ms):
         left = ms
@@ -314,16 +330,17 @@ class AutoRecorder:
             s.event("ECU_IDENTIFIED", i)
         self.identity = []
         self._write_pre_roll(s)
-        self._attach_marks(s, now)
+        # marcas e publicacao da sessao sob o mesmo bloqueio de mark(): um toque nesse instante ja vai para a sessao
         with self._lock:
+            self._attach_marks(s, now)
             self.recent[s.id] = s
             while len(self.recent) > 20:
                 self.recent.pop(next(iter(self.recent)))
-        self.current = s
+            self.current = s
         cap = None
         try:
             cap = CrankCapture(elm, s, caps, self.timing(cfg), reconnect=self.connect, sleep=self.sleep,
-                               full=full is not None, dtc_snapshots=True)
+                               full=full is not None, dtc_snapshots=True, better_profile=self._better_profile(caps))
             report = cap.run(self.is_enabled, self.on_cycle)
         finally:
             self.current = None
@@ -337,6 +354,12 @@ class AutoRecorder:
         except Exception:
             pass
         return report
+
+    def _better_profile(self, caps):
+        def better(e):
+            c = self.cache.get(e.protocol, SLOT_FULL, e.ecu_signature) or self.cache.get(e.protocol, SLOT_CRANK, e.ecu_signature)
+            return c is not None and bool(c.ecu) and c.ecu == e.ecu_signature and c.ecu != caps.ecu
+        return better
 
     def _write_pre_roll(self, s):
         if not self.ring:

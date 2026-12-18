@@ -59,4 +59,28 @@ class AdapterCheckTest {
         assertFalse(r.appCompatible)
         assertTrue(r.lines().joinToString("\n").contains("ATSH/ATCRA"))
     }
+
+    @Test fun lowPowerAcceptedAdapterIsReinitialized() {
+        val (fake, e) = elm("1.4b")
+        val r = AdapterCheck.run(e, lpWaitMs = 1)
+        assertEquals(AdapterCheck.LowPower.ACCEPTED, r.lowPower)
+        val after = fake.commands.drop(fake.commands.indexOf("ATLP") + 1)
+        assertTrue("reinicia depois do ATLP", after.contains("ATZ") && after.contains("ATH1"))
+        assertTrue(r.lines().any { it.contains("ATLP") && it.contains("não grava nada") })
+    }
+
+    @Test fun lowPowerNotSupported() {
+        val r = AdapterCheck.run(elm("1.5", rejects = setOf("ATLP")).second, lpWaitMs = 1)
+        assertEquals(AdapterCheck.LowPower.NOT_SUPPORTED, r.lowPower)
+        assertTrue(r.lines().any { it.contains("não reconhece") })
+    }
+
+    @Test fun lowPowerWithoutWakeIsReported() {
+        var asleep = false
+        val (fake, e) = elm("1.4b")
+        val awake = fake.responder
+        fake.responder = { cmd -> if (cmd == "ATLP") { asleep = true; "OK" } else if (asleep) null else awake(cmd) }
+        val r = AdapterCheck.run(e, lpWaitMs = 1)
+        assertEquals(AdapterCheck.LowPower.NO_WAKE, r.lowPower)
+    }
 }

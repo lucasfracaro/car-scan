@@ -67,7 +67,9 @@ quando a tensão sobe para 13,3 V ou mais (alternador) ou quando você toca **Ma
 mesmo com a central muda. Os 60 s anteriores entram no arquivo como `PRE_ROLL`. Se o segundo toque (ao soltar a
 chave) vier antes de a gravação abrir, a janela marcada fica registrada com o horário real, sem inventar leituras.
 Se o adaptador foi conectado com a chave desligada, o app relê o protocolo e a identificação da central quando ela
-acorda; sem identificação confirmada, o perfil da preparação é marcado como provisório.
+acorda; sem identificação confirmada, os sinais da preparação (DIDs) esperam a confirmação, e se a central
+identificada tiver outra preparação, a gravação continua num novo segmento com ela. O resultado de uma partida
+marcada antes de a gravação abrir também vai para a pasta da sessão.
 
 Durante a partida o app lê só rotação, tensão e os sinais da partida (perfil rápido). O perfil completo só volta
 com o motor estável (mais de 500 rpm por 5 s). "Central em silêncio" só é registrado depois de confirmar que o
@@ -88,7 +90,9 @@ Cuidados: o ELM327 fica ligado na tomada OBD e consome a bateria do carro; com o
 
 Não existe como provar que um ELM327 é original. O teste aponta sinais claros de clone: versões que a Elm
 Electronics nunca lançou (1.4a, 1.5) e comandos de leitura que a versão informada deveria aceitar (AT@1, AT@2,
-ATPPS, ATIGN, ATRD). Também reconhece chips STN (OBDLink). Nada é gravado no adaptador.
+ATPPS, ATIGN, ATRD). Também reconhece chips STN (OBDLink). No fim, testa o modo de economia (ATLP): o
+adaptador dorme por uns 2 s (veja se a luz apaga) e é reiniciado; isso mostra se ele aceita dormir por comando.
+Nada é gravado no adaptador.
 
 ## Programa para computador
 

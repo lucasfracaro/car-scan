@@ -132,7 +132,9 @@ class AttemptKeys:
     def __init__(self, get_session, recorder=None):
         self.get_session = get_session
         self.recorder = recorder
-        self.pending = None   # (destino, chave/tentativa, nome) aguardando o resultado, mesmo depois do fim da gravacao
+        # fila (a mais recente por ultimo, ate 5) de (destino, chave/tentativa, nome) aguardando o resultado, mesmo
+        # depois do fim da gravacao; respondida a mais recente, pergunta a anterior
+        self.pending = []
         self.thread = threading.Thread(target=self._loop, daemon=True)
 
     def start(self):
@@ -149,16 +151,21 @@ class AttemptKeys:
                 return
             self.handle(line.strip().lower())
 
+    def _add_pending(self, item):
+        self.pending = [p for p in self.pending if p[1] != item[1] or p[0] is not item[0]] + [item]
+        del self.pending[:-5]
+
     def handle(self, ans):
         if self.pending and ans:
             o = {"p": Outcome.STARTED, "n": Outcome.NOT_STARTED, "i": Outcome.INCONCLUSIVE}.get(ans[:1])
             if o is None:
                 print("Responda p (pegou), n (não pegou) ou i (inconclusivo) e Enter (Enter vazio marca nova partida).")
                 return
-            target, key, name = self.pending
+            target, key, name = self.pending.pop()
             saved = target.set_outcome(key, o)
             print(f">>> Tentativa {name}: {o}" + ("" if saved else " (NÃO gravado: gravação não encontrada)"))
-            self.pending = None
+            if self.pending:
+                print(f">>> Tentativa {self.pending[-1][2]} ainda sem resposta: o motor pegou? p / n / i (Enter)")
             return
         if self.recorder is not None:
             kind, name, key = self.recorder.mark()
@@ -168,7 +175,7 @@ class AttemptKeys:
             elif kind == "STARTED":
                 print(f">>> GIRO MARCADO ({name}). Enter de novo ao soltar a chave.")
             else:
-                self.pending = (self.recorder, key, name)
+                self._add_pending((self.recorder, key, name))
                 print(f">>> Fim da marcação ({name}). O motor pegou? p = pegou, n = não pegou, i = inconclusivo (Enter)")
             return
         s = self.get_session()
@@ -180,7 +187,7 @@ class AttemptKeys:
         else:
             last = s.last_attempt
             if last:
-                self.pending = (s, last.id, last.id)
+                self._add_pending((s, last.id, last.id))
             print(">>> Fim da marcação. O motor pegou? p = pegou, n = não pegou, i = inconclusivo (Enter)")
 
 

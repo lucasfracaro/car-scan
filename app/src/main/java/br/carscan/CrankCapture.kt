@@ -133,6 +133,8 @@ data class CrankTiming(
     /** Depois de [silentSlowAfterMs] de silencio, consulta mais devagar (poupa adaptador e bateria). null = nunca. */
     val silentPollSlowMs: Long? = null,
     val silentSlowAfterMs: Long = 120_000,
+    /** Com a ECU em silencio, reconfirma com 0100 a cada tanto (o 0100 pode voltar antes do 010C). */
+    val silentProbeMs: Long = 2_000,
     /** Esperas antes de cada tentativa de reconexao do Bluetooth (politica limitada). */
     val reconnectDelaysMs: List<Long> = listOf(1000, 3000, 10000),
     val maxBackoffMs: Long = 30000,
@@ -162,12 +164,24 @@ class CrankCapture(
     private val full: Boolean = false,
     /** Fotos das falhas (03/07/0A/0101/0202) no inicio, depois de cada tentativa e no fim, em falhas.csv. */
     private val dtcSnapshots: Boolean = false,
+    /**
+     * Gravacao automatica: confirma a identidade da central durante a captura (0100) quando ela nao estava
+     * confirmada no inicio. Os DIDs da preparacao esperam essa confirmacao; se a central identificada tiver outro
+     * perfil preparado (esta funcao devolve true), a sessao fecha fora de tentativa e a proxima usa esse perfil.
+     */
+    private val betterProfile: ((Elm327) -> Boolean)? = null,
 ) {
     private var elm: Elm327 = elm
     /** Adaptador em uso (troca numa reconexao): quem chamou continua com este depois do fim. */
     val currentElm: Elm327 get() = elm
     /** DIDs da preparacao suspensos: a reconexao achou outra ECU (identificacao diferente da preparacao). */
     private var didsSuspended = false
+    /** Identidade da central ainda nao confirmada nesta gravacao (so com [betterProfile]). */
+    private var identityPending = betterProfile != null && !(caps.ecu.isNotEmpty() && caps.ecu == elm.ecuSignature)
+    /** DIDs da preparacao esperando a identidade: nao entram como evidencia antes da confirmacao. */
+    private var didsPending = identityPending && caps.dids.isNotEmpty()
+    private var lastIdentityCheckMs: Long? = null
+    private var restartForProfile = false
     private var lastProtocolCheckMs: Long? = null
     private val leanCaps = caps.copy(dids = caps.dids.filter { it in Discovery.CRANK_DIDS })
     private val leanChannels = CrankProfile.channels(leanCaps, false)
@@ -233,7 +247,7 @@ class CrankCapture(
         var best: Channel? = null
         var bestScore = 1.0
         for (ch in channels) {
-            if (didsSuspended && ch.did != null) continue
+            if ((didsSuspended || didsPending) && ch.did != null) continue
             val p = effectivePeriod(ch)
             val last = state.getValue(ch.key).lastMs ?: (startMs - p)
             val score = (now - last).toDouble() / p
@@ -355,7 +369,7 @@ class CrankCapture(
      *  - sem resposta: NO DATA e erro de barramento. Depois de [CrankTiming.silentAfter] seguidas, confirma com 0100
      *    (eco 41 00 + bitmap) e com o ATRV; so declara silencio se a ECU nao responder E o adaptador estiver vivo.
      */
-    private fun watchEcu(status: QueryStatus) {
+    private fun watchEcu(status: QueryStatus, sentIn: String? = session.attemptId, crossed: Boolean = false) {
         val now = session.elapsedMs()
         when (status) {
             QueryStatus.OK, QueryStatus.NEGATIVE_RESPONSE -> {
@@ -369,6 +383,8 @@ class CrankCapture(
                 return
             }
             QueryStatus.PARSE_ERROR, QueryStatus.UNEXPECTED_RESPONSE -> {
+                // estado desconhecido: nao conta como ausencia (a contagem e de NO DATA seguidos)
+                noAnswerInRow = 0
                 timeoutsInRow = 0
                 checkProtocol(now)
                 if (!rpmUnavailableLogged) {
@@ -378,6 +394,7 @@ class CrankCapture(
                 return
             }
             QueryStatus.TIMEOUT, QueryStatus.ADAPTER_ERROR -> {
+                noAnswerInRow = 0
                 if (++timeoutsInRow == timing.silentAfter) session.event("ADAPTER_UNRESPONSIVE",
                     "$timeoutsInRow pedidos sem resposta do próprio adaptador ($status): estado da ECU desconhecido")
                 return
@@ -417,7 +434,31 @@ class CrankCapture(
             }
         }
         val a = session.attemptId
-        if (silent && a != null && a !in lostConfirmed) lostDuringAttempt(a, status)
+        if (silent && a != null && a !in lostConfirmed) {
+            // so atribui a perda a tentativa se o 010C sem resposta foi enviado E respondido dentro dela
+            if (crossed || sentIn != a) {
+                if (now - lastProbeMs >= timing.silentProbeMs) recheckSilence(now)
+            } else lostDuringAttempt(a, status)
+        } else if (silent && now - lastProbeMs >= timing.silentProbeMs) recheckSilence(now)
+    }
+
+    /**
+     * Silencio ja declarado: reconfirma com 0100 periodicamente. A central pode voltar a responder ao 0100 antes
+     * do 010C (ou o 010C nunca voltar): isso encerra o silencio como "ECU ativa, RPM indisponivel", nao motor
+     * funcionando. O evento historico (perda confirmada numa tentativa) continua registrado.
+     */
+    private fun recheckSilence(now: Long) {
+        val (kind, p) = probe()
+        when (kind) {
+            Obd.Probe.ALIVE, Obd.Probe.NEGATIVE -> {
+                if (kind == Obd.Probe.ALIVE) elm.updateSignature(p)?.let { session.event("ECU_IDENTIFIED", "identificação da ECU $it") }
+                endSilence(now, "respondeu ao 0100 (${p.status}) com o 010C ainda sem resposta")
+                rpmUnavailableLogged = true
+                session.event("RPM_UNAVAILABLE", "ECU respondeu ao 0100 depois do silêncio, 010C ainda sem resposta: ECU ativa, RPM indisponível (não é motor funcionando)")
+            }
+            Obd.Probe.INVALID -> checkProtocol(now)
+            else -> {}
+        }
     }
 
     /**
@@ -433,7 +474,36 @@ class CrankCapture(
             rpmUnavailableLogged = false
             session.event("PROTOCOL_DETECTED", "protocolo $change (ATDPN) depois de a central acordar; leituras anteriores no formato antigo")
             session.putMeta(mapOf("protocol" to elm.protocol))
+            if (betterProfile != null) identityPending = true
         }
+    }
+
+    /**
+     * Gravacao iniciada antes de a central se identificar (marcacao ou queda de tensao com a ECU muda): com a
+     * RPM respondendo e fora de tentativa, confirma a identidade pelo 0100. Igual a da preparacao: libera os DIDs.
+     * Outra: os DIDs continuam fora e, se houver perfil preparado para ela, fecha para a proxima sessao usa-lo.
+     */
+    private fun confirmIdentity(now: Long) {
+        lastIdentityCheckMs = now
+        val (kind, p) = probe()
+        if (kind != Obd.Probe.ALIVE) return
+        elm.updateSignature(p)
+        val sig = elm.ecuSignature
+        if (sig.isEmpty()) return
+        identityPending = false
+        if (caps.ecu.isNotEmpty() && sig == caps.ecu) {
+            session.putMeta(mapOf("ecu" to sig, "identificacao_ecu" to "confirmada durante a gravação"))
+            if (didsPending) session.event("ECU_CONFIRMED", "identificação $sig igual à da preparação: DIDs da preparação liberados")
+            else session.event("ECU_CONFIRMED", "identificação $sig igual à da preparação")
+            didsPending = false
+            return
+        }
+        session.putMeta(mapOf("ecu" to sig))
+        val better = runCatching { betterProfile?.invoke(elm) == true }.getOrDefault(false)
+        session.event("ECU_IDENTIFIED", "identificação $sig" + (if (caps.ecu.isNotEmpty()) " diferente da preparação (${caps.ecu})" else "") +
+            if (better) ": há perfil preparado para esta central, a gravação continua num novo segmento com ele" else
+                if (didsPending) ": DIDs da preparação continuam fora desta gravação" else "")
+        if (better) restartForProfile = true
     }
 
     private fun endSilence(now: Long, why: String) {
@@ -456,6 +526,9 @@ class CrankCapture(
         session.event("ECU_PROBE", "0100 ${p.status} [${p.raw}]; $atrv; protocolo ${elm.protocol}; $header")
         when {
             kind == Obd.Probe.ALIVE || kind == Obd.Probe.NEGATIVE -> endSilence(session.elapsedMs(), "respondeu ao 0100 de confirmação")
+            kind == Obd.Probe.NO_ANSWER && alive && session.attemptId != a ->
+                // a marcacao mudou durante a confirmacao: nao da para dizer em qual janela a perda aconteceu
+                session.event("ECU_LOSS_AT_BOUNDARY", "010C e 0100 sem resposta, mas a tentativa $a mudou durante a confirmação: perda não atribuída à tentativa")
             kind == Obd.Probe.NO_ANSWER && alive -> {
                 lostConfirmed.add(a)
                 val s = silences.removeAt(silences.lastIndex)
@@ -522,7 +595,9 @@ class CrankCapture(
             cover(a, "010C", r.status == QueryStatus.OK && !b)
             stableSince = if (r.status == QueryStatus.OK && v != null && v >= 500.0) (stableSince ?: now) else null
             line.append("rpm ${v?.let(Obd::fmt) ?: r.status.name}")
-            watchEcu(r.status)
+            watchEcu(r.status, a, b)
+            if (identityPending && !silent && r.status == QueryStatus.OK && session.attemptId == null &&
+                (lastIdentityCheckMs?.let { now - it >= 2000 } ?: true)) confirmIdentity(now)
             // tentativa encerrada: foto das falhas depois que a ECU estiver respondendo
             val cur = session.attemptId
             if (lastAttemptSeen != null && cur != lastAttemptSeen) queueDtc("apos_$lastAttemptSeen")
@@ -605,6 +680,11 @@ class CrankCapture(
                 val since = silences.lastOrNull()?.takeIf { silent }?.startMs
                 if (limit != null && since != null && session.elapsedMs() - since > limit) {
                     endReason = "ECU sem resposta por mais de ${limit / 60000} min (provavelmente carro desligado)"
+                    break
+                }
+                if (restartForProfile && session.attemptId == null && !silent) {
+                    endReason = "central identificada: a gravação continua num novo segmento com o perfil preparado dela"
+                    segmented = true
                     break
                 }
                 val seg = timing.maxSegmentMs
@@ -748,7 +828,7 @@ object CrankAnalysis {
         val dur = (end - a.startMs).coerceAtLeast(1)
         out.add("Tentativa $id (${outcomeText(a.outcome)}, ${Obd.fmt(dur / 1000.0)} s):")
         if (r.silences.any { id in it.attempts }) {
-            out.add("  ATENÇÃO: a ECU parou de responder (010C e 0100, confirmado) durante esta tentativa, com o adaptador ativo e a chave ligada. " +
+            out.add("  ATENÇÃO: a ECU parou de responder (010C e 0100, confirmado) durante esta tentativa, com o adaptador ativo (o app não lê o estado da chave). " +
                 "Verificar alimentação da ECU, relé principal, fusíveis, massas e a rede de diagnóstico; o resultado da " +
                 "confirmação com 0100 e do cabeçalho está em eventos.csv (ECU_PROBE). Não conclui defeito da ECU sozinho.")
         }
