@@ -40,13 +40,21 @@ fun wideRows(dir: File): List<Map<String, String>> {
     }
 }
 
+/** Le a tabela longa (amostras.csv) como lista de mapas cabecalho -> valor. */
+fun longRows(dir: File): List<Map<String, String>> {
+    val all = csv(dir, "amostras.csv")
+    return all.drop(1).map { all.first().zip(it).toMap() }
+}
+
 fun props(dir: File) = java.util.Properties().apply { File(dir, "sessao.properties").inputStream().use { load(it) } }
 
 /** Adaptador simulado ja inicializado em CAN; [ecu] responde aos pedidos de diagnostico. */
 fun connectedElm(ecu: (String) -> String?): Pair<FakeElm, Elm327> {
-    val fake = FakeElm { cmd -> if (cmd.startsWith("AT") || cmd == "0100") FakeElm.init(cmd) else ecu(cmd) }
+    var initializing = true
+    val fake = FakeElm { cmd -> if (cmd.startsWith("AT") || (initializing && cmd == "0100")) FakeElm.init(cmd) else ecu(cmd) }
     val elm = fake.elm()
     elm.init()
+    initializing = false
     return fake to elm
 }
 
@@ -58,3 +66,18 @@ class StopAfter(private val n: Int) : () -> Boolean {
 
 /** Continua ate a sessao ter [n] linhas (ciclos completos ou interrompidos). */
 fun untilRows(s: Session, n: Int): () -> Boolean = { s.rows < n }
+
+/** Relogio de teste: cada leitura do relogio monotonico avanca [stepMs]. */
+class StepClock(private val stepMs: Long) : Clock {
+    private var t = 0L
+    override fun wallMs() = 1_766_000_000_000L + t / 1_000_000
+    override fun monoNanos(): Long { t += stepMs * 1_000_000; return t }
+}
+
+fun caps(dids: List<String>, pids: Set<Int> = setOf(0x0C, 0x05, 0x0F)) =
+    Capabilities("6", pids, dids, emptyMap(), null, "teste")
+
+val FAST = CrankTiming(pidTimeoutMs = 50, didTimeoutMs = 50, silentPollMs = 1, reconnectDelaysMs = listOf(1, 1, 1))
+
+/** Linhas em que a coluna [id] foi lida (status diferente de NOT_SAMPLED). */
+fun List<Map<String, String>>.sampled(id: String) = filter { it["${id}_status"] != "NOT_SAMPLED" }

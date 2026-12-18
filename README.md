@@ -17,8 +17,9 @@ e instale no celular (permita "instalar apps de fontes desconhecidas").
 | Falhas | Códigos gravados, pendentes e permanentes da injeção |
 | Freeze frame | Valores dos sensores no momento em que a falha foi gravada |
 | Ao vivo | Todos os sensores padrão em tempo real, com gravação em CSV |
-| Partida | Grava RPM, tensão, temperaturas e o sincronismo Renault enquanto você tenta dar a partida |
-| Marcar giro | No modo Partida: toque ao girar a chave e de novo ao soltar. Só dentro dessa marcação o app comenta a rotação |
+| Preparar partida | Com o carro funcionando: descobre quais sinais a central responde e guarda, para a Partida começar sem esperar |
+| Partida | Modo partida/vigia: RPM em todo ciclo e os demais sinais intercalados por prioridade. Pode ficar ligado enquanto desliga e religa o carro |
+| Marcar giro | No modo Partida: toque ao girar a chave e de novo ao soltar (o app pergunta se pegou). Só dentro dessa marcação o app comenta a rotação |
 | Renault | Sinais específicos da injeção do Duster (serviço 22) |
 | Módulos | Procura ABS, airbag, UCH/imobilizador, painel etc. e lê as falhas de cada um |
 | Salvar CSV | Exporta de novo a última gravação (ou uma recuperada) para Downloads/CarScan |
@@ -40,6 +41,17 @@ uma gravação interrompida é recuperada (marcada como incompleta) na próxima 
 Formato: separador vírgula, decimal com ponto, texto entre aspas quando necessário (independe do idioma do celular).
 Célula vazia nunca significa zero: o status ao lado diz o motivo (`NO_DATA`, `TIMEOUT`, `NEGATIVE_RESPONSE`
 com o código NRC, `BUS_ERROR`, `ADAPTER_ERROR`, `TRANSPORT_ERROR`, `PARSE_ERROR`, `UNEXPECTED_RESPONSE`, `NOT_SAMPLED`).
+
+### Modo Partida (perfil rápido)
+
+- `010C` (rotação) é lido em todo ciclo. Os outros sinais entram um por ciclo, conforme a prioridade:
+  ATRV e `0142` a cada ~250 ms; sincronismo `2016`/`2014` ~300 ms; `2161`, `2162`, `2005` ~500 ms;
+  `200E`, `2010`, `281C` ~1 s; `2021`, `2022` ~2 s; temperaturas ~5 s; `2008`, `FD8B` ~10 s.
+- Sinal que não responde 3 vezes seguidas passa a ser lido cada vez menos (até 30 s), para não roubar tempo da rotação.
+- Se o `010C` para de responder, o app considera a ECU em silêncio: fora de uma tentativa marcada isso é tratado
+  como chave desligada (normal); durante uma tentativa vira alerta, e o app confirma com `0100` e reenvia o cabeçalho.
+- Se o Bluetooth cai, o app tenta reconectar até 3 vezes (1 s, 3 s, 10 s) e continua na mesma gravação.
+- O resumo mostra leituras de RPM por segundo e o maior intervalo; abaixo de 2 por segundo, avisa que a resolução é baixa.
 
 ## Programa para computador
 

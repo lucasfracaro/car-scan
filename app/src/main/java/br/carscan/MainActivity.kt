@@ -36,6 +36,8 @@ class MainActivity : Activity() {
     private var socket: BluetoothSocket? = null
     private var elm: Elm327? = null
     private var adapterVersion = ""
+    @Volatile private var device: BluetoothDevice? = null
+    private val caps by lazy { DiscoveryCache(File(filesDir, "capacidades.properties")) }
     private val store by lazy { SessionStore(File(filesDir, "sessions")) }
     /** Gravacao em andamento (para o botao Marcar giro). */
     @Volatile private var current: Session? = null
@@ -86,6 +88,7 @@ class MainActivity : Activity() {
             "Módulos" to { job(::modules) }))
         root.addView(row("PARAR" to ::stopJob, "Marcar giro" to ::markAttempt, "Salvar CSV" to ::saveCsv,
             "Apagar falhas" to ::confirmClear))
+        root.addView(row("Preparar partida (com o carro funcionando)" to { job(::prepare) }))
 
         out = TextView(this).apply { typeface = Typeface.MONOSPACE; textSize = 13f; setTextIsSelectable(true) }
         scroll = ScrollView(this).apply { addView(out) }
@@ -130,7 +133,7 @@ class MainActivity : Activity() {
         if (!gate.tryStart()) { busy(); return }
         worker.execute {
             try { f(e) } catch (ex: Exception) { print("Erro: ${ex.message}") } finally {
-                try { Obd.resetHeaders(e) } catch (_: Exception) {}
+                try { Obd.resetHeaders(elm ?: e) } catch (_: Exception) {}
                 gate.finish() // so libera nova tarefa depois de fechar arquivos e restaurar o adaptador
             }
         }
@@ -147,8 +150,14 @@ class MainActivity : Activity() {
         val s = current
         if (s == null || s.kind != "partida") { print("Use \"Marcar giro\" durante o modo Partida."); return }
         val id = s.toggleAttempt()
-        print(if (id != null) "\n>>> TENTATIVA $id: girando. Toque em \"Marcar giro\" de novo ao soltar a chave.\n"
-              else "\n<<< Fim da tentativa.\n")
+        if (id != null) { print("\n>>> TENTATIVA $id: girando. Toque em \"Marcar giro\" de novo ao soltar a chave.\n"); return }
+        val ended = s.lastAttempt?.id ?: return
+        print("\n<<< Fim da tentativa $ended.\n")
+        val labels = arrayOf("Pegou", "Não pegou", "Inconclusiva")
+        val values = arrayOf(Outcome.STARTED, Outcome.NOT_STARTED, Outcome.INCONCLUSIVE)
+        AlertDialog.Builder(this).setTitle("Tentativa $ended: o motor pegou?")
+            .setItems(labels) { _, i -> s.setOutcome(ended, values[i]); print("Tentativa $ended: ${labels[i]}") }
+            .setNegativeButton("Depois", null).show()
     }
 
     // ---------------------------------------------------------------- Bluetooth
@@ -179,20 +188,14 @@ class MainActivity : Activity() {
         setStatus("Conectando a ${dev.name}...")
         worker.execute {
             try {
-                try { socket?.close() } catch (_: Exception) {}
-                val s = try {
-                    dev.createRfcommSocketToServiceRecord(spp).also { it.connect() }
-                } catch (e: Exception) {
-                    dev.createInsecureRfcommSocketToServiceRecord(spp).also { it.connect() }
-                }
-                socket = s
-                val e = Elm327(s.inputStream, s.outputStream)
-                val (ver, first) = e.init()
+                val (e, ver, first) = open(dev)
                 elm = e
                 adapterVersion = ver
-                setStatus("Conectado: $ver | ${e.protocolName()}")
+                device = dev
+                val ecuOk = e.parse(first).isNotEmpty()
+                setStatus("Adaptador: $ver | ${e.protocolName()} | ECU ${if (ecuOk) "respondeu" else "sem resposta"}")
                 print("Adaptador: $ver")
-                if (e.parse(first).isEmpty()) print("Aviso: o carro não respondeu (${first.joinToString(" ")}). Chave ligada?")
+                if (!ecuOk) print("Aviso: o adaptador conectou, mas a central não respondeu (${first.joinToString(" ")}). Chave ligada?")
                 else print("Carro respondeu. Pronto.")
             } catch (ex: Exception) {
                 setStatus("Falha ao conectar")
@@ -201,6 +204,31 @@ class MainActivity : Activity() {
                 gate.finish()
             }
         }
+    }
+
+    /** Abre o Bluetooth e inicializa o ELM327. */
+    @SuppressLint("MissingPermission")
+    private fun open(dev: BluetoothDevice): Triple<Elm327, String, List<String>> {
+        try { socket?.close() } catch (_: Exception) {}
+        val s = try {
+            dev.createRfcommSocketToServiceRecord(spp).also { it.connect() }
+        } catch (e: Exception) {
+            dev.createInsecureRfcommSocketToServiceRecord(spp).also { it.connect() }
+        }
+        socket = s
+        val e = Elm327(s.inputStream, s.outputStream)
+        val (ver, first) = e.init()
+        return Triple(e, ver, first)
+    }
+
+    /** Usado pelo modo Partida quando o Bluetooth cai: reabre o mesmo adaptador. */
+    private fun reconnect(): Elm327? {
+        val dev = device ?: return null
+        print("Bluetooth caiu; tentando reconectar...")
+        val (e, _, _) = open(dev)
+        elm = e
+        print("Reconectado.")
+        return e
     }
 
     // ---------------------------------------------------------------- Funcoes
@@ -306,21 +334,42 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Descoberta separada (BUG-04): guarda o que a central responde para a Partida comecar sem esperar. */
+    private fun prepare(e: Elm327) {
+        show("Preparando o modo Partida (somente leitura)...\nIdeal: motor funcionando ou chave ligada.\n")
+        val c = Discovery.run(e, readVin = true)
+        caps.save(c)
+        print("Protocolo ${c.protocol}. PIDs de partida suportados: " +
+            Discovery.CRANK_PIDS.filter { it in c.pids || it == 0x0C }.joinToString(", ") { "01%02X".format(it) })
+        print("Sinais Renault que responderam (${c.dids.size}):")
+        for (d in c.dids) RenaultDuster.BY_DID[d].orEmpty().forEach { print("  22$d  ${it.name}") }
+        if (c.failed.isNotEmpty()) {
+            print("Não responderam (não serão lidos na Partida):")
+            for ((k, v) in c.failed) print("  $k: $v")
+        }
+        print("\nPronto. O modo Partida vai usar essa lista e já começar gravando.")
+    }
+
     private fun crank(e: Elm327) {
         show("Preparando modo partida...")
-        val found = CrankCapture.discover(e)
-        val dids = found.filter { it.status == QueryStatus.OK }.map { it.did }
-        found.firstOrNull { it.status == QueryStatus.TRANSPORT_ERROR }?.let { throw IOException(it.query.error ?: "Bluetooth") }
-        val s = store.start("partida", CrankCapture.columns(dids), meta(e))
-        CrankCapture.logDiscovery(s, found)
+        val c = caps.get(e.protocol) ?: run {
+            print("Sem preparação salva para este protocolo: fazendo uma rápida agora. Depois use \"Preparar partida\" com o carro funcionando.")
+            Discovery.run(e, timeoutMs = 300, budgetMs = 4000).also { caps.save(it) }
+        }
+        if (e.isCan && c.dids.isNotEmpty() && !Obd.selectRenault(e)) print("Aviso: o adaptador não confirmou o cabeçalho 7E0.")
+        val s = store.start("partida", CrankProfile.columns(c), meta(e) + mapOf("capacidades" to c.savedAt))
+        s.event("PROFILE", "Partida rápida; DIDs ${c.dids.joinToString(" ")}; sem resposta: " +
+            c.failed.entries.joinToString(" ") { "${it.key}=${it.value}" })
         current = s
-        val extraNames = dids.flatMap { d -> RenaultDuster.BY_DID[d].orEmpty().map { it.name } }
-        show("MODO PARTIDA (gravando em disco)\nCom a chave ligada e o motor parado:\n" +
+        val extraNames = c.dids.flatMap { d -> RenaultDuster.BY_DID[d].orEmpty().map { it.name } }
+        show("MODO PARTIDA / VIGIA (gravando em disco)\n" +
+            "Pode deixar ligado enquanto desliga e religa o carro: a ECU sumir com a chave desligada é normal.\n" +
             "1. Toque em \"Marcar giro\" no momento em que girar a chave.\n" +
-            "2. Toque em \"Marcar giro\" de novo quando soltar a chave.\n3. Toque PARAR quando terminar.\n" +
+            "2. Toque em \"Marcar giro\" de novo ao soltar e diga se pegou.\n3. Toque PARAR quando terminar.\n" +
+            "Deixe a tela ligada e o app aberto durante a gravação.\n" +
             (if (extraNames.isEmpty()) "" else "Sinais Renault: ${extraNames.joinToString(", ")}\n") + "\n")
         val report = try {
-            CrankCapture(e, s, dids).run({ running }) { print(it) }
+            CrankCapture(e, s, c, reconnect = ::reconnect).run({ running }) { print(it) }
         } finally {
             current = null
         }
@@ -343,7 +392,7 @@ class MainActivity : Activity() {
         print("${ok.size} de ${RenaultDuster.BY_DID.size} comandos responderam.")
         if (ok.isEmpty()) { print("A central do seu carro não respondeu a esses comandos."); return }
         val sigs = ok.flatMap { RenaultDuster.BY_DID[it].orEmpty() }
-        record(e, "renault", sigs.map { Column(CrankCapture.sigId(it), it.name, it.unit) }) { s ->
+        record(e, "renault", sigs.map { Column(CrankProfile.sigId(it), it.name, it.unit) }) { s ->
             while (running) {
                 val t0 = System.currentTimeMillis()
                 val wall = s.wallMs(); val ms = s.elapsedMs()
@@ -356,8 +405,8 @@ class MainActivity : Activity() {
                         for (sig in RenaultDuster.BY_DID[did].orEmpty()) {
                             val x = r.values[sig]
                             val st = r.statusOf(sig)
-                            s.sample(CrankCapture.sigId(sig), sig.unit, st, x, r.query)
-                            cells[CrankCapture.sigId(sig)] = Cell(x, st)
+                            s.sample(CrankProfile.sigId(sig), sig.unit, st, x, r.query)
+                            cells[CrankProfile.sigId(sig)] = Cell(x, st)
                             sb.append("%-34s %s %s\n".format(sig.name, x?.let(Obd::fmt) ?: st.name, sig.unit))
                         }
                         if (r.status == QueryStatus.TRANSPORT_ERROR) throw IOException(r.query.error ?: "Bluetooth")
