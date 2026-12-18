@@ -41,11 +41,25 @@ def csv_line(cells):
     return ",".join(esc(c) for c in cells)
 
 
+def number(v):
+    """Ate 3 casas (preserva 0,001 V do 0142), sem zeros inuteis, sempre com ponto."""
+    from decimal import ROUND_HALF_UP, Decimal
+    if v != v or v in (float("inf"), float("-inf")):
+        return ""
+    d = Decimal(v).quantize(Decimal("0.001"), rounding=ROUND_HALF_UP).normalize()
+    t = format(d, "f")
+    return "0" if t in ("-0", "0", "-0.000") else t
+
+
 def csv_value(v):
     if v is None:
         return ""
-    if isinstance(v, (int, float)) and not isinstance(v, bool):
-        return fmt(v)
+    if isinstance(v, bool):
+        return str(v)
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        return number(v)
     return str(v)
 
 
@@ -97,7 +111,9 @@ def write_props(path, props):
         f.write("#Car Scan\n")
         for k, v in props.items():
             f.write(f"{k}={_esc_prop(v)}\n")
-    os.replace(tmp, path)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)   # troca atomica: nunca deixa o arquivo pela metade
 
 
 def read_props(path):
@@ -142,13 +158,14 @@ class Session:
         self._seq = 0
         self._windows = []
         self.props = dict(meta or {})
-        self.props.update(schema_version="1", session_id=sid, kind=kind, started=iso(clock.wall_ms()),
+        self.summary_provider = None   # refaz o resumo quando o resultado chega depois do fim
+        self.props.update(schema_version="2", session_id=sid, kind=kind, started=iso(clock.wall_ms()),
                           status=STATUS_RECORDING, columns="|".join(ids))
         self._save_props()
         self._wide = self._open("dados.csv")
         self._long = self._open("amostras.csv")
         self._events = self._open("eventos.csv")
-        head = ["hora", "ms", "tentativa"]
+        head = ["hora", "ms", "tentativa", "qualidade"]
         for c in columns:
             head += [f"{c.label} ({c.unit})" if c.unit else c.label, f"{c.id}_status"]
         self._wide.write(csv_line(head) + "\n")
@@ -169,7 +186,7 @@ class Session:
 
     _UNSET = object()
 
-    def sample(self, signal, unit, status, value, q=None, attempt=_UNSET, quality="OK"):
+    def sample(self, signal, unit, status, value, q=None, attempt=_UNSET, quality="OK", wall_ms=None, ms=None):
         """Uma leitura (tabela longa). attempt = tentativa no envio; FRONTEIRA_TENTATIVA se a marcacao mudou."""
         with self._lock:
             if self.closed:
@@ -180,14 +197,24 @@ class Session:
             sent = str((ex.started_ns - self.start_mono) // 1_000_000) if ex else ""
             lat = q.latency_ms if q is not None else None
             self._long.write(csv_line([
-                self.id, attempt or "", iso(self.clock.wall_ms()), self.elapsed_ms(), sent, signal,
+                self.id, attempt or "", iso(self.clock.wall_ms() if wall_ms is None else wall_ms),
+                self.elapsed_ms() if ms is None else ms, sent, signal,
                 q.command if q is not None else "", str(status),
                 csv_value(value) if status == QueryStatus.OK else "", unit,
                 "" if lat is None else lat, quality, (q.error or "") if q is not None else "",
                 q.raw if q is not None else ""]) + "\n")
 
-    def dtc(self, label, reads):
+    def dtc(self, label, reads, announce=True):
         """Foto das falhas (falhas.csv)."""
+        with self._lock:
+            if self.closed:
+                return
+            self.dtc_rows(label, reads)
+            if announce:
+                self.event("DTC_SNAPSHOT", self.dtc_summary(label, reads))
+
+    def dtc_rows(self, label, reads):
+        """So as linhas de falhas.csv (gravadas uma a uma)."""
         with self._lock:
             if self.closed:
                 return
@@ -200,14 +227,17 @@ class Session:
                                        " ".join(r.codes), r.error or "", r.raw]))
             with open(path, "a", encoding="utf-8", newline="") as f:
                 f.write("\n".join(lines) + "\n")
-            ok = [f"{r.mode}@{r.ecu} {' '.join(r.codes) or 'nenhum'}" for r in reads if r.status == QueryStatus.OK]
-            self.event("DTC_SNAPSHOT", f"{label}: " + ("; ".join(ok) or "sem resposta"))
+
+    @staticmethod
+    def dtc_summary(label, reads):
+        ok = [f"{r.mode}@{r.ecu} {' '.join(r.codes) or 'nenhum'}" for r in reads if r.status == QueryStatus.OK]
+        return f"{label}: " + ("; ".join(ok) or "sem resposta")
 
     def write_summary(self, lines):
         with open(os.path.join(self.dir, "resumo.txt"), "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
 
-    def row(self, cells, wall_ms=None, ms=None):
+    def row(self, cells, wall_ms=None, ms=None, quality="OK", attempt=_UNSET):
         """Uma linha da tabela larga. Coluna sem celula vira NOT_SAMPLED; nunca desalinha."""
         with self._lock:
             if self.closed:
@@ -215,12 +245,14 @@ class Session:
             unknown = set(cells) - self._ids
             if unknown:
                 raise ValueError(f"colunas desconhecidas: {sorted(unknown)}")
+            if attempt is Session._UNSET:
+                attempt = self.attempt_id
             out = [iso(self.clock.wall_ms() if wall_ms is None else wall_ms),
-                   self.elapsed_ms() if ms is None else ms, self.attempt_id or ""]
+                   self.elapsed_ms() if ms is None else ms, attempt or "", quality]
             for c in self.columns:
                 cell = cells.get(c.id) or Cell(None, QueryStatus.NOT_SAMPLED)
                 out += [csv_value(cell.value) if cell.status == QueryStatus.OK else "", str(cell.status)]
-            assert len(out) == 3 + 2 * len(self.columns)
+            assert len(out) == 4 + 2 * len(self.columns)
             self._wide.write(csv_line(out) + "\n")
             self.rows += 1
             self.flush()
@@ -256,6 +288,8 @@ class Session:
                 return
 
     def set_outcome(self, attempt, outcome):
+        """Resultado da tentativa. Depois do fim da gravacao, vai para eventos.csv e sessao.properties e o resumo
+        e refeito."""
         with self._lock:
             for i in range(len(self._windows) - 1, -1, -1):
                 if self._windows[i].id == attempt:
@@ -263,10 +297,35 @@ class Session:
                     break
             else:
                 return
-            if self.closed:
+            line = csv_line([iso(self.clock.wall_ms()), self.elapsed_ms(), "ATTEMPT_RESULT", attempt,
+                             outcome + (" (informado depois do fim da gravação)" if self.closed else "")]) + "\n"
+            if not self.closed:
+                self._events.write(line)
+                self.flush()
                 return
-            self._events.write(csv_line([iso(self.clock.wall_ms()), self.elapsed_ms(), "ATTEMPT_RESULT", attempt, outcome]) + "\n")
-            self.flush()
+            with open(os.path.join(self.dir, "eventos.csv"), "a", encoding="utf-8", newline="") as f:
+                f.write(line)
+            self.props[f"resultado_{attempt}"] = outcome
+            if outcome != Outcome.STARTED:
+                self.props.setdefault("protegida", f"tentativa {attempt} {outcome}")
+            self._save_props()
+            if self.summary_provider:
+                try:
+                    self.write_summary(self.summary_provider())
+                except Exception:
+                    pass
+
+    def put_meta(self, m):
+        with self._lock:
+            self.props.update(m)
+            self._save_props()
+
+    def protect(self, reason):
+        """Evidencia importante: a limpeza automatica nao apaga (ver retention)."""
+        with self._lock:
+            self.props.setdefault("protegida", reason)
+            if self.closed:
+                self._save_props()
 
     @property
     def last_attempt(self):
@@ -290,6 +349,15 @@ class Session:
                 self._end_window(self.attempt_id)
                 self.attempt_id = None
             self.event("SESSION_END", reason)
+            for w in self._windows:
+                if w.outcome:
+                    self.props[f"resultado_{w.id}"] = w.outcome
+            for w in self._windows:
+                if w.outcome in (Outcome.NOT_STARTED, Outcome.INCONCLUSIVE):
+                    self.props.setdefault("protegida", f"tentativa {w.id} {w.outcome}")
+                    break
+            if not complete:
+                self.props.setdefault("protegida", "gravação incompleta")
             self.closed = True
             for f in (self._wide, self._long, self._events):
                 try:
@@ -312,6 +380,7 @@ class SessionInfo:
     status: str
     end_reason: str
     exported: bool
+    protected_reason: str = None
 
 
 class SessionStore:
@@ -349,7 +418,7 @@ class SessionStore:
             return None
         p = read_props(f)
         return SessionInfo(d, p.get("session_id", os.path.basename(d)), p.get("kind", ""), p.get("status", ""),
-                           p.get("end_reason"), "exported" in p)
+                           p.get("end_reason"), "exported" in p, p.get("protegida"))
 
     def _update(self, d, change):
         f = os.path.join(d, "sessao.properties")
@@ -374,6 +443,7 @@ class SessionStore:
 
             def ch(p):
                 p.update(status=STATUS_INCOMPLETE, end_reason=reason, recovered=iso(self.clock.wall_ms()))
+                p.setdefault("protegida", "gravação interrompida")
             self._update(s.dir, ch)
             with open(os.path.join(s.dir, "eventos.csv"), "a", encoding="utf-8", newline="") as f:
                 f.write(csv_line([iso(self.clock.wall_ms()), "", "SESSION_RECOVERED", "", "sessão interrompida; dados preservados"]) + "\n")

@@ -124,11 +124,13 @@ def recover(store):
 
 
 class AttemptKeys:
-    """Le o teclado numa thread: Enter liga/desliga a marcacao de tentativa; ao fechar pergunta se pegou."""
+    """Le o teclado numa thread: Enter liga/desliga a marcacao de tentativa; ao fechar pergunta se pegou.
+    No automatico sem gravacao em andamento, Enter arma a marcacao (abre a gravacao na hora)."""
 
-    def __init__(self, get_session):
+    def __init__(self, get_session, arm=None):
         self.get_session = get_session
-        self.pending = None
+        self.arm = arm
+        self.pending = None   # (sessao, tentativa) aguardando o resultado, mesmo depois do fim da gravacao
         self.thread = threading.Thread(target=self._loop, daemon=True)
 
     def start(self):
@@ -143,25 +145,31 @@ class AttemptKeys:
                 return
             if not line:
                 return
-            s = self.get_session()
-            if s is None or s.closed:
-                continue
             ans = line.strip().lower()
             if self.pending:
                 o = {"p": Outcome.STARTED, "n": Outcome.NOT_STARTED, "i": Outcome.INCONCLUSIVE}.get(ans[:1])
                 if o is None:
                     print("Responda p (pegou), n (não pegou) ou i (inconclusivo) e Enter.")
                     continue
-                s.set_outcome(self.pending, o)
-                print(f">>> Tentativa {self.pending}: {o}")
+                ps, aid = self.pending
+                ps.set_outcome(aid, o)
+                print(f">>> Tentativa {aid}: {o}")
                 self.pending = None
+                continue
+            s = self.get_session()
+            if s is None or s.closed:
+                if self.arm:
+                    self.arm()
+                    print(">>> PARTIDA MARCADA sem gravação em andamento: a gravação começa já (ou na próxima conexão). "
+                          "Enter de novo ao soltar a chave.")
                 continue
             aid = s.toggle_attempt()
             if aid:
                 print(f">>> GIRO MARCADO ({aid}). Enter de novo ao soltar a chave.")
             else:
                 last = s.last_attempt
-                self.pending = last.id if last else None
+                if last:
+                    self.pending = (s, last.id)
                 print(">>> Fim da marcação. O motor pegou? p = pegou, n = não pegou, i = inconclusivo (Enter)")
 
 
@@ -219,7 +227,7 @@ def cmd_info(elm, args, version):
 
 def cmd_dtc(elm, args, version):
     labels = {"03": "GRAVADOS (confirmados)", "07": "PENDENTES (falha detectada, ainda nao confirmada)",
-              "0A": "PERMANENTES", "0101": "STATUS DA LUZ DE INJECAO"}
+              "0A": "PERMANENTES", "0101": "STATUS DA LUZ DE INJECAO", "0202": "FREEZE FRAME (codigo que o gerou)"}
     last = None
     for r in obd.dtc_snapshot(elm, 5000):
         if r.mode != last:
@@ -229,6 +237,7 @@ def cmd_dtc(elm, args, version):
             print(f"  sem resposta ({r.status}{': ' + r.error if r.error else ''})")
         else:
             print(f"  modulo {r.ecu}: {', '.join(r.codes) if r.codes else 'nenhum'}")
+    print("\n(nenhum código foi apagado)")
     print("\nDica: use também 'modules' para ver falhas do imobilizador, ABS etc.")
 
 
@@ -299,6 +308,10 @@ def cmd_prepare(elm, args, version):
         print("Não responderam (não serão lidos na Partida):")
         for k, v in c.failed.items():
             print(f"  {k}: {v}")
+    print("\nFalhas atuais (referência com o carro bom; nada é apagado):")
+    for r in obd.dtc_snapshot(elm):
+        where = f"@{r.ecu}" if r.ecu else ""
+        print(f"  {r.mode}{where}: " + ((" ".join(r.codes) or "nenhuma") if r.status == QueryStatus.OK else str(r.status)))
     print("\nPronto. O modo partida vai usar essa lista e já começar gravando.")
 
 
@@ -322,7 +335,7 @@ def cmd_check_adapter(elm, args, version):
 
 
 def cmd_crank(elm, args, version):
-    c = cache_of(args).get(elm.protocol)
+    c = cache_of(args).get(elm.protocol, ecu=elm.ecu_signature)
     if c is None:
         print("Sem preparação salva: gravando só rotação e tensão, para não perder o início da partida.\n"
               "Rode 'preparar' com o carro funcionando para incluir os outros sinais.")
@@ -530,9 +543,11 @@ def cmd_auto(args):
     cfg = AutoSettings(retention_days=args.dias, max_bytes=args.mb * 1024 * 1024)
     conn = Connector(args, quiet=True)
 
-    print(f"Modo automático: guarda {cfg.retention_days} dias / {args.mb} MB em {args.pasta}.\n"
-          "Deixe o adaptador no carro e este programa aberto; ele grava sozinho quando a central responder.\n"
-          "Enter marca o giro da partida (e pergunta se pegou). Ctrl+C desliga.\n")
+    print(f"Modo automático: guarda {cfg.retention_days} dias / {args.mb} MB em {args.pasta} "
+          "(gravações com tentativa que não pegou, perda da central ou incompletas não são apagadas).\n"
+          "Deixe o adaptador no carro e este programa aberto. Conectado, ele fica de vigia e grava quando a central "
+          "responde, quando você marca a partida ou quando a tensão cai como na partida.\n"
+          "Enter marca o giro da partida (e pergunta se pegou), mesmo antes de a central responder. Ctrl+C desliga.\n")
     print("Dica: rode 'varredura' uma vez com o carro funcionando para gravar todos os sinais.\n")
     with Stop() as stop:
         rec = AutoRecorder(conn, store, cache, lambda: cfg, stop.running,
@@ -541,7 +556,7 @@ def cmd_auto(args):
                                          "device": platform.node(), "programa": "desktop"},
                            on_report=lambda s, r: print("\n".join(r.summary()) + f"\nGravado em {s.dir}\n"),
                            on_cycle=print if args.verbose else (lambda t: None))
-        AttemptKeys(lambda: rec.current).start()
+        AttemptKeys(lambda: rec.current, rec.mark).start()
         try:
             rec.run_loop()
         finally:

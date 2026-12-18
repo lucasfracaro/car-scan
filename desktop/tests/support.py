@@ -49,6 +49,10 @@ class FakeElm:
         self._line = ""
         self._lock = threading.Lock()
 
+    def inject(self, text):
+        """Coloca bytes na entrada como se o adaptador tivesse mandado agora."""
+        self._push(text)
+
     def _push(self, text):
         with self._lock:
             self._buf += text.encode("ascii")

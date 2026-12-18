@@ -28,7 +28,12 @@ object AdapterCheck {
         val findings: List<String>,
         /** O que o app precisa: comando -> ok. */
         val needs: Map<String, Boolean>,
+        /** Mediana do tempo de resposta do 0100. */
         val latencyMs: Long?,
+        val latencyP95Ms: Long? = null,
+        val latencySamples: Int = 0,
+        /** Leitura do ATIGN (entrada IgnMon), so informativa. */
+        val ignition: String? = null,
     ) {
         val appCompatible: Boolean get() = needs.values.all { it }
 
@@ -36,7 +41,8 @@ object AdapterCheck {
             val out = mutableListOf("Adaptador: $idText")
             out.add(when (verdict) {
                 Verdict.STN -> "Chip STN (OBDLink ou similar): não é um ELM327, mas é compatível e costuma ser melhor."
-                Verdict.CLONE_CERTAIN -> "É um clone: informa a versão ${version ?: "?"}, que a Elm Electronics nunca lançou."
+                Verdict.CLONE_CERTAIN -> "Firmware não oficial: informa a versão ${version ?: "?"}, que a Elm Electronics nunca lançou " +
+                    "(é forte indício de clone, mas o teste não examina o hardware)."
                 Verdict.CLONE_LIKELY -> "Provável clone: recusa comandos que a versão ${version ?: "?"} original aceita."
                 Verdict.NO_CLONE_SIGNS -> "Nenhum sinal de clone encontrado (isso não prova que é original: clones bons existem)."
                 Verdict.UNKNOWN -> "Não deu para identificar a versão."
@@ -44,21 +50,29 @@ object AdapterCheck {
             findings.forEach { out.add("  - $it") }
             out.add("Para o Car Scan: " + if (appCompatible) "faz tudo o que o app precisa." else "falta algo importante:")
             needs.filterValues { !it }.keys.forEach { out.add("  - não funcionou: $it") }
-            latencyMs?.let { out.add("Tempo de resposta do 0100: $it ms" + if (it > 300) " (lento; a partida terá menos leituras por segundo)" else "") }
+            latencyMs?.let {
+                out.add("Tempo de resposta do 0100: mediana $it ms, p95 ${latencyP95Ms ?: it} ms ($latencySamples pedidos)" +
+                    if ((latencyP95Ms ?: it) > 300) " (lento; a partida terá menos leituras por segundo)" else "")
+            }
+            ignition?.let { out.add("ATIGN (entrada de ignição do adaptador): $it. Só informativo: muitos adaptadores não ligam esse pino à chave; confira com a chave desligada e ligada antes de confiar.") }
             return out
         }
     }
 
     fun parseVersion(id: String): String? = Regex("v(\\d+\\.\\d+[a-z]?)", RegexOption.IGNORE_CASE).find(id)?.groupValues?.get(1)?.lowercase()
 
-    private fun accepted(lines: List<String>) = lines.isNotEmpty() && lines.none { it.trim() == "?" }
+    /** Aceito = respondeu com prompt, com texto, e sem mensagem de erro ("?", ERROR, STOPPED, NO DATA...). */
+    private fun accepted(ex: Exchange) = ex.promptReceived && ex.lines.isNotEmpty() && Elm327.textStatus(ex.lines) == null
+
+    private fun accepted(elm: Elm327, cmd: String) = runCatching { accepted(elm.exchange(cmd, 1000)) }.getOrDefault(false)
 
     fun run(elm: Elm327): Report {
         val id = elm.send("ATI", 2000).joinToString(" ").trim()
         val findings = mutableListOf<String>()
-        val sti = elm.send("STI", 1000)
-        if (accepted(sti) && sti.any { it.uppercase().startsWith("STN") }) {
-            return Report(id + " / " + sti.joinToString(" "), parseVersion(id), Verdict.STN, emptyList(), needs(elm), latency(elm))
+        val sti = elm.exchange("STI", 1000)
+        if (accepted(sti) && sti.lines.any { it.uppercase().startsWith("STN") }) {
+            val (med, p95, n) = latency(elm)
+            return Report(id + " / " + sti.lines.joinToString(" "), parseVersion(id), Verdict.STN, emptyList(), needs(elm), med, p95, n, ignition(elm))
         }
         val version = parseVersion(id)
         val verdict: Verdict
@@ -70,33 +84,49 @@ object AdapterCheck {
         } else {
             val v = versionNumber(version)
             val rejected = READ_ONLY.filter { (_, since) -> versionNumber(since) <= v }
-                .filterNot { (cmd, _) -> accepted(elm.send(cmd, 1000)) }
+                .filterNot { (cmd, _) -> accepted(elm, cmd) }
                 .map { it.first }
             if (rejected.isNotEmpty()) findings.add("Recusou: ${rejected.joinToString(", ")} (respondeu \"?\").")
-            val desc = elm.send("AT@1", 1000).joinToString(" ")
-            if (accepted(listOf(desc)) && !desc.uppercase().contains("OBD")) findings.add("Descrição (AT@1) diferente da original: \"$desc\".")
+            val descEx = elm.exchange("AT@1", 1000)
+            val desc = descEx.lines.joinToString(" ")
+            if (accepted(descEx) && !desc.uppercase().contains("OBD")) findings.add("Descrição (AT@1) diferente da original: \"$desc\".")
             verdict = if (rejected.isNotEmpty()) Verdict.CLONE_LIKELY else Verdict.NO_CLONE_SIGNS
             if (version.startsWith("2.")) findings.add("Para versões 2.x o teste só confere comandos da série 1.x.")
         }
-        return Report(id, version, verdict, findings, needs(elm), latency(elm))
+        val (med, p95, n) = latency(elm)
+        return Report(id, version, verdict, findings, needs(elm), med, p95, n, ignition(elm))
     }
+
+    private fun ignition(elm: Elm327): String? = runCatching {
+        val ex = elm.exchange("ATIGN", 1000)
+        if (accepted(ex)) ex.lines.joinToString(" ") else null
+    }.getOrNull()
 
     /** O que o app usa: tensao, protocolo, cabecalho e filtro (sinais Renault), resposta da ECU. */
     private fun needs(elm: Elm327): Map<String, Boolean> {
         val m = LinkedHashMap<String, Boolean>()
         m["ATRV (tensão)"] = elm.adapterVoltage().first.ok
-        m["ATDPN (protocolo)"] = accepted(elm.send("ATDPN", 1000))
+        val dpn = elm.exchange("ATDPN", 1000)
+        m["ATDPN (protocolo)"] = accepted(dpn) && Regex("^A?[0-9A-C]$").matches(dpn.lines.joinToString("").trim().uppercase())
         if (elm.isCan11) {
             m["ATSH/ATCRA (sinais Renault)"] = Obd.selectRenault(elm)
             Obd.resetHeaders(elm)
         }
-        m["0100 (central responde)"] = elm.request("0100", 2000).ok
+        m["0100 (central responde)"] = Obd.probeEcu(elm, 2000, if (elm.isCan11) RenaultDuster.RX else null).first == Obd.Probe.ALIVE
         return m
     }
 
-    private fun latency(elm: Elm327): Long? {
-        val q = elm.request("0100", 2000)
-        return if (q.ok) q.latencyMs else null
+    /** Mediana e p95 do tempo de resposta de ate [n] pedidos 0100 (para no primeiro que falhar). */
+    private fun latency(elm: Elm327, n: Int = 10): Triple<Long?, Long?, Int> {
+        val l = mutableListOf<Long>()
+        repeat(n) {
+            val q = elm.request("0100", 2000)
+            if (!q.ok) return@repeat
+            q.latencyMs?.let { l.add(it) }
+        }
+        if (l.isEmpty()) return Triple(null, null, 0)
+        val s = l.sorted()
+        return Triple(s[s.size / 2], s[minOf(s.size - 1, (s.size * 95 + 99) / 100 - 1)], s.size)
     }
 
     private fun versionNumber(v: String): Double {

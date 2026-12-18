@@ -173,18 +173,22 @@ def _cmd(mode, pid):
 
 
 def supported_pids(elm, mode=1, timeout_ms=5000, deadline=None, clock=None):
-    """PIDs anunciados pelos bitmaps. deadline (ns monotonico) interrompe a busca se o prazo acabar."""
+    """PIDs anunciados pelos bitmaps. Cada pedido usa o menor entre timeout_ms e o que resta do deadline
+    (ns monotonico). So aceita bitmap de resposta completa e com eco."""
     import time
     clock = clock or time.monotonic_ns
     pids, base = set(), 0
     while True:
-        if deadline is not None and clock() > deadline:
+        t = timeout_ms if deadline is None else min(timeout_ms, (deadline - clock()) // 1_000_000)
+        if t <= 0:
             break
-        q = elm.request(_cmd(mode, base), timeout_ms)
+        q = elm.request(_cmd(mode, base), t)
         if q.status == QueryStatus.TRANSPORT_ERROR:
             raise TransportError(q.error or "porta")
+        if not q.ok:
+            break
         data = first_ecu(q.responses, 0x40 + mode)
-        if not data or len(data) < 2 or data[1] != base:
+        if not data or len(data) < 2 or data[1] != base or (mode == 2 and (len(data) < 3 or data[2] != 0)):
             break
         bits = data[2:6] if mode == 1 else data[3:7]
         if len(bits) < 4:
@@ -206,7 +210,7 @@ def query_pid(elm, pid, mode=1, timeout_ms=5000, expected_rx=None):
         return PidResult(q)
     resp = {k: v for k, v in q.responses.items() if expected_rx is None or k == expected_rx}
     data = first_ecu(resp, 0x40 + mode)
-    if data is None or len(data) < 2 or data[1] != pid:
+    if data is None or len(data) < 2 or data[1] != pid or (mode == 2 and (len(data) < 3 or data[2] != 0)):
         return PidResult(q.with_status(QueryStatus.UNEXPECTED_RESPONSE, q.raw))
     r = decode_pid(pid, data[2:] if mode == 1 else data[3:])
     if r is None:
@@ -245,30 +249,87 @@ class DtcRead:
     error: str = None
 
 
-def dtc_snapshot(elm, timeout_ms=1500):
-    """Foto das falhas OBD (somente leitura: 03, 07, 0A e 0101). Nunca usa o modo 04."""
+DTC_MODES = ("03", "07", "0A", "0101", "0202")   # so leitura: o modo 04 (apagar) nunca esta aqui
+
+
+def dtc_read(elm, mode, timeout_ms=1500):
+    """Um item da foto de falhas, validando prompt, servico, eco do PID e contagem de codigos.
+    Resposta incompleta ou inconsistente nunca vira 'nenhuma falha'."""
+    q = elm.request("020200" if mode == "0202" else mode, timeout_ms)
+    if q.status == QueryStatus.TRANSPORT_ERROR:
+        raise TransportError(q.error or "porta")
+    if not q.ok:
+        return [DtcRead(mode, "", q.status, [], q.raw, q.error)]
+    sid = int(mode[:2], 16) + 0x40
     out = []
-    for mode in ("03", "07", "0A", "0101"):
-        q = elm.request(mode, timeout_ms)
-        if q.status == QueryStatus.TRANSPORT_ERROR:
-            raise TransportError(q.error or "porta")
-        sid = int(mode[:2], 16) + 0x40
-        positives = {k: v for k, v in q.responses.items() if v and v[0] == sid}
-        if not positives:
-            out.append(DtcRead(mode, "", q.status, [], q.raw, q.error))
+    for ecu, data in q.responses.items():
+        if not data or data[0] != sid:
             continue
-        for ecu, data in positives.items():
-            if mode == "0101":
-                codes = [f"MIL {'acesa' if data[2] & 0x80 else 'apagada'}, {data[2] & 0x7F} código(s)"] if len(data) >= 3 else []
+
+        def bad(why):
+            return DtcRead(mode, ecu, QueryStatus.PARSE_ERROR, [], q.raw, why)
+        if mode == "0101":
+            if len(data) < 6 or data[1] != 0x01:
+                out.append(bad("resposta curta ou de outro PID"))
             else:
-                codes = _codes(data[2:] if elm.is_can else data[1:])
-            out.append(DtcRead(mode, ecu, QueryStatus.OK, codes, q.raw))
+                out.append(DtcRead(mode, ecu, QueryStatus.OK,
+                                   [f"MIL {'acesa' if data[2] & 0x80 else 'apagada'}, {data[2] & 0x7F} código(s)"], q.raw))
+        elif mode == "0202":
+            if len(data) < 5 or data[1] != 0x02 or data[2] != 0x00:
+                out.append(bad("resposta curta ou de outro PID"))
+            else:
+                codes = [] if data[3] == 0 and data[4] == 0 else [f"freeze frame: {dtc_to_str(data[3], data[4])}"]
+                out.append(DtcRead(mode, ecu, QueryStatus.OK, codes, q.raw))
+        elif elm.is_can:
+            count = data[1] if len(data) > 1 else None
+            body = data[2:]
+            if count is None or len(body) < 2 * count:
+                out.append(bad(f"contagem de códigos ({count}) maior que os bytes recebidos"))
+            else:
+                out.append(DtcRead(mode, ecu, QueryStatus.OK, _codes(body[:2 * count]), q.raw))
+        else:
+            out.append(DtcRead(mode, ecu, QueryStatus.OK, _codes(data[1:]), q.raw))
+    if not out:
+        out.append(DtcRead(mode, "", QueryStatus.UNEXPECTED_RESPONSE, [], q.raw, "sem resposta positiva do serviço"))
     return out
 
 
-def read_vin(elm):
-    data = first_ecu(elm.query("0902", 5000), 0x49)
-    if not data:
+def dtc_snapshot(elm, timeout_ms=1500):
+    """Foto das falhas OBD (somente leitura: 03, 07, 0A, 0101 e 0202). Nunca usa o modo 04."""
+    out = []
+    for m in DTC_MODES:
+        out += dtc_read(elm, m, timeout_ms)
+    return out
+
+
+ALIVE, NEGATIVE, NO_ANSWER, INVALID, ADAPTER = "ALIVE", "NEGATIVE", "NO_ANSWER", "INVALID", "ADAPTER"
+
+
+def probe_ecu(elm, timeout_ms, expected_rx):
+    """Confirma com 0100: so conta como viva uma resposta completa da origem certa com eco 41 00 e bitmap;
+    NRC da origem certa prova que a central responde (sem dados)."""
+    q = elm.request("0100", timeout_ms, expected_rx)
+    if q.status == QueryStatus.OK:
+        rel = [v for k, v in q.responses.items() if expected_rx is None or k == expected_rx]
+        kind = ALIVE if any(len(v) >= 6 and v[0] == 0x41 and v[1] == 0x00 for v in rel) else INVALID
+    elif q.status == QueryStatus.NEGATIVE_RESPONSE:
+        kind = NEGATIVE
+    elif q.status in (QueryStatus.NO_DATA, QueryStatus.BUS_ERROR):
+        kind = NO_ANSWER
+    elif q.status in (QueryStatus.PARSE_ERROR, QueryStatus.UNEXPECTED_RESPONSE):
+        kind = INVALID
+    else:
+        kind = ADAPTER
+    return kind, q
+
+
+def read_vin(elm, timeout_ms=5000):
+    """VIN pelo 0902, so com resposta completa e eco certo."""
+    q = elm.request("0902", timeout_ms)
+    if not q.ok:
+        return None
+    data = first_ecu(q.responses, 0x49)
+    if not data or len(data) < 3 or data[1] != 0x02:
         return None
     chars = bytes(b for b in data[3:] if 32 < b < 127).decode("ascii", "ignore")
     return chars[-17:] if len(chars) >= 17 else chars or None

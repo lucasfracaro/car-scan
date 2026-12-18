@@ -204,7 +204,7 @@ class QaTest(TmpCase):
         fake, elm = connected_elm(lambda c: table.get(c, "NO DATA"))
         c = caps([])
         s = SessionStore(self.tmp).start("partida", crank.columns(c))
-        CrankCapture(elm, s, c, FAST, dtc_snapshots=True).run(until_rows(s, 2))
+        CrankCapture(elm, s, c, FAST, dtc_snapshots=True).run(until_rows(s, 12))
         rows = parse_csv(os.path.join(s.dir, "falhas.csv"))[1:]
         self.assertTrue(any(r[2] == "inicio" and r[3] == "03" and r[4] == "7E8" and r[6] == "P0335" for r in rows), rows)
         self.assertTrue(any(r[2] == "inicio" and r[3] == "0A" and r[5] == "NO_DATA" for r in rows))

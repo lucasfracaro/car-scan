@@ -32,7 +32,7 @@ class SessionTest {
         assertEquals(Session.STATUS_INCOMPLETE, props(s.dir).getProperty("status"))
         val rows = wideRows(s.dir)
         assertEquals(11, rows.size)
-        assertEquals("9.50", rows.last()["Sinal A (V)"])
+        assertEquals("9.5", rows.last()["Sinal A (V)"])
         assertEquals("T1", rows.last()["tentativa"])
         assertEquals("SESSION_RECOVERED", csv(s.dir, "eventos.csv").last()[2])
         assertTrue(again.recoverIncomplete().isEmpty())  // nao recupera duas vezes
@@ -56,12 +56,12 @@ class SessionTest {
             s.row(mapOf("a" to Cell(12.345, QueryStatus.OK), "b" to Cell(3.5, QueryStatus.OK),
                 "c" to Cell("x,y \"z\"", QueryStatus.OK)))
             s.close("ok")
-            wideRows(s.dir).map { it - "hora" }
+            wideRows(s.dir).map { it - "hora" - "ms" }
         }
         assertEquals(outputs[0], outputs[1])
         val r = outputs[0].single()
-        assertEquals("12.35", r["Sinal A (V)"])
-        assertEquals("3.50", r["Throttle position, reference (%)"])
+        assertEquals("12.345", r["Sinal A (V)"])  // 3 casas: preserva 0,001 V
+        assertEquals("3.5", r["Throttle position, reference (%)"])
         assertEquals("x,y \"z\"", r["Texto \"com aspas\""])
         assertEquals("OK", r["c_status"])
     }

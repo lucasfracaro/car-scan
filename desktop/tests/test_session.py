@@ -24,7 +24,7 @@ class SessionTest(TmpCase):
         self.assertEqual(STATUS_INCOMPLETE, props(s.dir)["status"])
         rows = wide_rows(s.dir)
         self.assertEqual(11, len(rows))
-        self.assertEqual("9.50", rows[-1]["Sinal A (V)"])
+        self.assertEqual("9.5", rows[-1]["Sinal A (V)"])
         self.assertEqual("T1", rows[-1]["tentativa"])
         self.assertEqual("SESSION_RECOVERED", events(s)[-1][2])
         self.assertEqual([], again.recover_incomplete())
@@ -51,12 +51,12 @@ class SessionTest(TmpCase):
             s = SessionStore(self.new_folder()).start("aovivo", COLS)
             s.row({"a": Cell(12.345, QueryStatus.OK), "b": Cell(3.5, QueryStatus.OK), "c": Cell('x,y "z"', QueryStatus.OK)})
             s.close("ok")
-            outs.append([{k: v for k, v in r.items() if k != "hora"} for r in wide_rows(s.dir)])
+            outs.append([{k: v for k, v in r.items() if k not in ("hora", "ms")} for r in wide_rows(s.dir)])
         locale.setlocale(locale.LC_ALL, "C")
         self.assertEqual(outs[0], outs[1])
         r = outs[0][0]
-        self.assertEqual("12.35", r["Sinal A (V)"])
-        self.assertEqual("3.50", r["Throttle position, reference (%)"])
+        self.assertEqual("12.345", r["Sinal A (V)"])  # 3 casas: preserva 0,001 V
+        self.assertEqual("3.5", r["Throttle position, reference (%)"])
         self.assertEqual('x,y "z"', r['Texto "com aspas"'])
         self.assertEqual("OK", r["c_status"])
 

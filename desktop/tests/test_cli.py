@@ -72,4 +72,4 @@ class CliTest(TmpCase):
 
     def test_adapter_check(self):
         out = self.run_cli("testar-adaptador")
-        self.assertIn("É um clone: informa a versão 1.5", out)
+        self.assertIn("Firmware não oficial: informa a versão 1.5", out)

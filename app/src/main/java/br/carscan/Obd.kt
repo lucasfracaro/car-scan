@@ -93,16 +93,23 @@ object Obd {
         resp.entries.sortedBy { if (it.key == "7E8") "" else it.key }
             .firstOrNull { it.value.isNotEmpty() && it.value[0] == modeByte }?.value
 
-    /** PIDs anunciados pelos bitmaps. [deadline] (nanoTime) interrompe a busca se o prazo acabar. */
-    fun supportedPids(elm: Elm327, mode: Int = 1, timeoutMs: Long = 5000, deadline: Long? = null): List<Int> {
+    /**
+     * PIDs anunciados pelos bitmaps. [deadline] (nanoTime) interrompe a busca se o prazo acabar; cada pedido usa
+     * o menor entre [timeoutMs] e o tempo que resta. So aceita bitmap de resposta completa (com prompt) e com eco.
+     */
+    fun supportedPids(elm: Elm327, mode: Int = 1, timeoutMs: Long = 5000, deadline: Long? = null,
+                      nanoTime: () -> Long = System::nanoTime): List<Int> {
         val pids = sortedSetOf<Int>()
         var base = 0
         while (true) {
-            if (deadline != null && System.nanoTime() > deadline) break
+            val t = if (deadline != null) minOf(timeoutMs, (deadline - nanoTime()) / 1_000_000) else timeoutMs
+            if (t <= 0) break
             val cmd = "%02X%02X".format(mode, base) + if (mode == 2) "00" else ""
-            val q = elm.request(cmd, timeoutMs)
+            val q = elm.request(cmd, t)
             if (q.status == QueryStatus.TRANSPORT_ERROR) throw java.io.IOException(q.error ?: "Bluetooth")
-            val data = firstEcu(q.responses, 0x40 + mode)?.takeIf { it.size >= 2 && it[1] == base } ?: break
+            if (!q.ok) break
+            val data = firstEcu(q.responses, 0x40 + mode)
+                ?.takeIf { it.size >= 2 && it[1] == base && (mode == 1 || (it.size >= 3 && it[2] == 0)) } ?: break
             val bits = if (mode == 1) data.drop(2).take(4) else data.drop(3).take(4)
             if (bits.size < 4) break
             val mask = (bits[0].toLong() shl 24) or (bits[1].toLong() shl 16) or (bits[2].toLong() shl 8) or bits[3].toLong()
@@ -123,8 +130,9 @@ object Obd {
         val data = (if (expectedRx != null) q.responses.filterKeys { it == expectedRx } else q.responses)
             .let { firstEcu(it, 0x40 + mode) }
             ?: return PidResult(q.withStatus(QueryStatus.UNEXPECTED_RESPONSE, q.raw), null)
-        // a resposta tem de ecoar o PID pedido; senao e de outra consulta
-        if (data.size < 2 || data[1] != pid) return PidResult(q.withStatus(QueryStatus.UNEXPECTED_RESPONSE, q.raw), null)
+        // a resposta tem de ecoar o PID pedido (e o quadro 00 no modo 02); senao e de outra consulta
+        if (data.size < 2 || data[1] != pid || (mode == 2 && (data.size < 3 || data[2] != 0)))
+            return PidResult(q.withStatus(QueryStatus.UNEXPECTED_RESPONSE, q.raw), null)
         val r = decode(pid, if (mode == 1) data.drop(2) else data.drop(3))
             ?: return PidResult(q.withStatus(QueryStatus.PARSE_ERROR, "resposta curta: ${q.raw}"), null)
         return PidResult(q, r)
@@ -148,41 +156,90 @@ object Obd {
         return res
     }
 
-    /** Leitura de falhas de um modo (03, 07, 0A) ou do status 0101, por modulo, com o motivo quando nao houver. */
+    /** Leitura de falhas de um modo (03, 07, 0A), do status 0101 ou do freeze frame 0202, por modulo, com o motivo quando nao houver. */
     data class DtcRead(val mode: String, val ecu: String, val status: QueryStatus, val codes: List<String>, val raw: String, val error: String?)
 
+    /** Pedidos da foto de falhas: so leitura. O modo 04 (apagar) nunca esta aqui. */
+    val DTC_MODES = listOf("03", "07", "0A", "0101", "0202")
+
+    private fun dtcCommand(mode: String) = if (mode == "0202") "020200" else mode
+
     /**
-     * Foto das falhas OBD (somente leitura: modos 03, 07, 0A e PID 0101). Nunca usa o modo 04.
-     * Cada modulo que respondeu vira uma linha; sem resposta vira uma linha com o status.
+     * Le um item da foto de falhas, validando prompt, servico, eco do PID e a contagem de codigos.
+     * Resposta incompleta ou inconsistente nunca vira "nenhuma falha": fica com o status e o texto bruto.
      */
-    fun dtcSnapshot(elm: Elm327, timeoutMs: Long = 1500): List<DtcRead> {
+    fun dtcRead(elm: Elm327, mode: String, timeoutMs: Long = 1500): List<DtcRead> {
+        val q = elm.request(dtcCommand(mode), timeoutMs)
+        if (q.status == QueryStatus.TRANSPORT_ERROR) throw java.io.IOException(q.error ?: "Bluetooth")
+        if (!q.ok) return listOf(DtcRead(mode, "", q.status, emptyList(), q.raw, q.error))
+        val sid = mode.take(2).toInt(16) + 0x40
         val out = mutableListOf<DtcRead>()
-        for (mode in listOf("03", "07", "0A", "0101")) {
-            val q = elm.request(mode, timeoutMs)
-            if (q.status == QueryStatus.TRANSPORT_ERROR) throw java.io.IOException(q.error ?: "Bluetooth")
-            val sid = mode.take(2).toInt(16) + 0x40
-            val positives = q.responses.filterValues { it.isNotEmpty() && it[0] == sid }
-            if (positives.isEmpty()) { out.add(DtcRead(mode, "", q.status, emptyList(), q.raw, q.error)); continue }
-            for ((ecu, data) in positives) {
-                val codes = mutableListOf<String>()
-                if (mode == "0101") {
-                    if (data.size >= 3) codes.add("MIL ${if (data[2] and 0x80 != 0) "acesa" else "apagada"}, ${data[2] and 0x7F} código(s)")
-                } else {
-                    val body = if (elm.isCan) data.drop(2) else data.drop(1)
-                    var i = 0
-                    while (i + 1 < body.size) {
-                        if (body[i] != 0 || body[i + 1] != 0) codes.add(dtcToStr(body[i], body[i + 1]))
-                        i += 2
+        for ((ecu, data) in q.responses) {
+            if (data.isEmpty() || data[0] != sid) continue
+            fun bad(why: String) = DtcRead(mode, ecu, QueryStatus.PARSE_ERROR, emptyList(), q.raw, why)
+            out.add(when (mode) {
+                "0101" -> if (data.size < 6 || data[1] != 0x01) bad("resposta curta ou de outro PID")
+                    else DtcRead(mode, ecu, QueryStatus.OK,
+                        listOf("MIL ${if (data[2] and 0x80 != 0) "acesa" else "apagada"}, ${data[2] and 0x7F} código(s)"), q.raw, null)
+                "0202" -> if (data.size < 5 || data[1] != 0x02 || data[2] != 0x00) bad("resposta curta ou de outro PID")
+                    else DtcRead(mode, ecu, QueryStatus.OK,
+                        if (data[3] == 0 && data[4] == 0) emptyList() else listOf("freeze frame: ${dtcToStr(data[3], data[4])}"), q.raw, null)
+                else -> {
+                    val codes = mutableListOf<String>()
+                    if (elm.isCan) {
+                        val count = data.getOrNull(1)
+                        val body = data.drop(2)
+                        if (count == null || body.size < count * 2) bad("contagem de códigos ($count) maior que os bytes recebidos")
+                        else {
+                            for (i in 0 until count) if (body[2 * i] != 0 || body[2 * i + 1] != 0) codes.add(dtcToStr(body[2 * i], body[2 * i + 1]))
+                            DtcRead(mode, ecu, QueryStatus.OK, codes, q.raw, null)
+                        }
+                    } else {
+                        val body = data.drop(1)
+                        var i = 0
+                        while (i + 1 < body.size) { if (body[i] != 0 || body[i + 1] != 0) codes.add(dtcToStr(body[i], body[i + 1])); i += 2 }
+                        DtcRead(mode, ecu, QueryStatus.OK, codes, q.raw, null)
                     }
                 }
-                out.add(DtcRead(mode, ecu, QueryStatus.OK, codes, q.raw, null))
-            }
+            })
         }
+        if (out.isEmpty()) out.add(DtcRead(mode, "", QueryStatus.UNEXPECTED_RESPONSE, emptyList(), q.raw, "sem resposta positiva do serviço"))
         return out
     }
 
-    fun readVin(elm: Elm327): String? {
-        val data = firstEcu(elm.query("0902"), 0x49) ?: return null
+    /**
+     * Foto das falhas OBD (somente leitura: 03, 07, 0A, 0101 e 0202). Nunca usa o modo 04.
+     * Cada modulo que respondeu vira uma linha; sem resposta vira uma linha com o status.
+     */
+    fun dtcSnapshot(elm: Elm327, timeoutMs: Long = 1500): List<DtcRead> = DTC_MODES.flatMap { dtcRead(elm, it, timeoutMs) }
+
+    /** Resultado da confirmacao com 0100: separa ECU viva, ECU que so recusou, silencio e problema do adaptador. */
+    enum class Probe { ALIVE, NEGATIVE, NO_ANSWER, INVALID, ADAPTER }
+
+    /**
+     * Confirma se a central responde, com o 0100 (todo modulo OBD atende). So conta como viva uma resposta completa
+     * da origem certa com eco 41 00 e os 4 bytes do bitmap; NRC da origem certa prova que ela responde (sem dados).
+     */
+    fun probeEcu(elm: Elm327, timeoutMs: Long, expectedRx: String?): Pair<Probe, QueryResult> {
+        val q = elm.request("0100", timeoutMs, expectedRx)
+        val kind = when (q.status) {
+            QueryStatus.OK -> {
+                val rel = if (expectedRx != null) q.responses.filterKeys { it == expectedRx } else q.responses
+                if (rel.values.any { it.size >= 6 && it[0] == 0x41 && it[1] == 0x00 }) Probe.ALIVE else Probe.INVALID
+            }
+            QueryStatus.NEGATIVE_RESPONSE -> Probe.NEGATIVE
+            QueryStatus.NO_DATA, QueryStatus.BUS_ERROR -> Probe.NO_ANSWER
+            QueryStatus.PARSE_ERROR, QueryStatus.UNEXPECTED_RESPONSE -> Probe.INVALID
+            else -> Probe.ADAPTER
+        }
+        return kind to q
+    }
+
+    /** VIN pelo 0902, so com resposta completa e eco certo. */
+    fun readVin(elm: Elm327, timeoutMs: Long = 5000): String? {
+        val q = elm.request("0902", timeoutMs)
+        if (!q.ok) return null
+        val data = firstEcu(q.responses, 0x49)?.takeIf { it.size >= 3 && it[1] == 0x02 } ?: return null
         val s = data.drop(3).filter { it in 33..126 }.map { it.toChar() }.joinToString("")
         return if (s.length >= 17) s.takeLast(17) else s.ifEmpty { null }
     }

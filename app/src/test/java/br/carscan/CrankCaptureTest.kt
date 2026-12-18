@@ -95,7 +95,7 @@ class CrankCaptureTest {
         val (s, cap) = capture(elm)
         cap.run(untilRows(s, 10))
         val head = csv(s.dir, "dados.csv").first()
-        assertEquals(3 + 2 * CrankProfile.columns(caps(dids)).size, head.size)
+        assertEquals(4 + 2 * CrankProfile.columns(caps(dids)).size, head.size)
         val rows = wideRows(s.dir)  // falha se alguma linha tiver outro numero de colunas
         val r2014 = rows.sampled("did_2014_0_8").single()
         assertEquals("", r2014["Camshaft top dead center synchronization"])
@@ -241,7 +241,7 @@ class CrankCaptureTest {
         val cmds = fake.commands.drop(sentBefore)
         assertTrue(cmds.contains("0100") && cmds.contains("ATSH7E0"))
         val text = report.summary().joinToString("\n")
-        assertTrue(text, text.contains("ATENÇÃO: a ECU parou de responder (010C e 0100) durante esta tentativa"))
+        assertTrue(text, text.contains("ATENÇÃO: a ECU parou de responder (010C e 0100, confirmado) durante esta tentativa"))
         assertTrue(text, text.contains("Não conclui defeito da ECU"))
     }
 
@@ -299,7 +299,7 @@ class CrankCaptureTest {
         val report = cap.run({ n < 3 })
         val ev = events(s).filter { it[2] == "SYNC_COUNTER_CHANGE" }
         assertEquals(listOf("5 -> 7"), ev.map { it[4] })
-        assertEquals(listOf(5.0, 5.0, 7.0), report.lossCounter.map { it.value })
+        assertEquals(listOf(5.0, 7.0), report.lossCounter.map { it.value })  // primeiro valor e cada mudança
         assertTrue(report.summary().joinToString("\n").contains("mudou de 5 para 7"))
     }
 
@@ -319,7 +319,7 @@ class CrankCaptureTest {
         val (_, elm) = connectedElm { cmd -> if (cmd == "222014") "NO DATA" else base(cmd) }
         val (s, cap) = capture(elm, clock = StepClock(10))
         val report = cap.run(untilRows(s, 400))
-        assertEquals(400, report.rpm.size)  // 010C em todo ciclo
+        assertEquals(400, report.rpmTotal)  // 010C em todo ciclo
         val ok = report.channelReads.getValue("2016")
         val bad = report.channelReads.getValue("2014")  // mesmo periodo, mas sem resposta
         assertTrue("2016=$ok 2014=$bad", bad * 3 < ok)

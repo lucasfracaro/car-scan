@@ -36,9 +36,14 @@ object Csv {
 
     fun line(cells: List<String>): String = cells.joinToString(SEP) { esc(it) }
 
+    /** Numero com ate 3 casas (preserva 0,001 V do 0142), sem zeros inuteis, sempre com ponto. */
+    fun number(v: Double): String =
+        if (v.isNaN() || v.isInfinite()) "" else java.math.BigDecimal(v).setScale(3, java.math.RoundingMode.HALF_UP)
+            .stripTrailingZeros().toPlainString().let { if (it == "-0") "0" else it }
+
     fun value(v: Any?): String = when (v) {
         null -> ""
-        is Double -> if (v.isNaN() || v.isInfinite()) "" else Obd.fmt(v)
+        is Double -> number(v)
         is Float -> value(v.toDouble())
         else -> v.toString()
     }
@@ -91,6 +96,9 @@ class Session internal constructor(
     var closed = false
         private set
 
+    /** Recalcula o resumo quando o resultado de uma tentativa chega depois do fim da gravacao. */
+    @Volatile var summaryProvider: (() -> List<String>)? = null
+
     /** Tentativa de partida marcada pelo usuario (null fora de uma tentativa). */
     @Volatile var attemptId: String? = null
         private set
@@ -98,14 +106,14 @@ class Session internal constructor(
     init {
         require(columns.map { it.id }.toSet().size == columns.size) { "colunas repetidas" }
         props.putAll(meta)
-        props["schema_version"] = "1"
+        props["schema_version"] = "2"
         props["session_id"] = id
         props["kind"] = kind
         props["started"] = Csv.iso(clock.wallMs())
         props["status"] = STATUS_RECORDING
         props["columns"] = columns.joinToString("|") { it.id }
         saveProps()
-        wide.write(Csv.line(listOf("hora", "ms", "tentativa") +
+        wide.write(Csv.line(listOf("hora", "ms", "tentativa", "qualidade") +
             columns.flatMap { listOf(if (it.unit.isEmpty()) it.label else "${it.label} (${it.unit})", "${it.id}_status") }))
         wide.newLine()
         long.write(Csv.line(listOf("session_id", "tentativa", "hora", "ms", "ms_envio", "sinal", "pedido", "status",
@@ -130,10 +138,10 @@ class Session internal constructor(
      */
     @Synchronized
     fun sample(signal: String, unit: String, status: QueryStatus, value: Any?, q: QueryResult?,
-               attempt: String? = attemptId, quality: String = "OK") {
+               attempt: String? = attemptId, quality: String = "OK", wallMs: Long? = null, ms: Long? = null) {
         if (closed) return
         val sentMs = q?.exchange?.let { ((it.startedNanos - startMono) / 1_000_000).toString() } ?: ""
-        long.write(Csv.line(listOf(id, attempt ?: "", Csv.iso(clock.wallMs()), elapsedMs().toString(), sentMs, signal,
+        long.write(Csv.line(listOf(id, attempt ?: "", Csv.iso(wallMs ?: clock.wallMs()), (ms ?: elapsedMs()).toString(), sentMs, signal,
             q?.command ?: "", status.name, if (status == QueryStatus.OK) Csv.value(value) else "", unit,
             q?.latencyMs?.toString() ?: "", quality, q?.error ?: "", q?.raw ?: "")))
         long.newLine()
@@ -141,7 +149,15 @@ class Session internal constructor(
 
     /** Foto das falhas (falhas.csv), ex.: no inicio e no fim da gravacao. */
     @Synchronized
-    fun dtc(label: String, reads: List<Obd.DtcRead>) {
+    fun dtc(label: String, reads: List<Obd.DtcRead>, announce: Boolean = true) {
+        if (closed) return
+        dtcRows(label, reads)
+        if (announce) event("DTC_SNAPSHOT", dtcSummary(label, reads))
+    }
+
+    /** So as linhas de falhas.csv (gravadas uma a uma, sem esperar a foto inteira). */
+    @Synchronized
+    fun dtcRows(label: String, reads: List<Obd.DtcRead>) {
         if (closed) return
         val f = File(dir, "falhas.csv")
         val header = !f.exists()
@@ -150,26 +166,28 @@ class Session internal constructor(
         for (r in reads) sb.append(Csv.line(listOf(Csv.iso(clock.wallMs()), elapsedMs().toString(), label, r.mode, r.ecu,
             r.status.name, r.codes.joinToString(" "), r.error ?: "", r.raw))).append("\n")
         f.appendText(sb.toString())
-        event("DTC_SNAPSHOT", "$label: " + reads.filter { it.status == QueryStatus.OK }.joinToString("; ") {
-            "${it.mode}@${it.ecu} ${it.codes.joinToString(" ").ifEmpty { "nenhum" }}" }.ifEmpty { "sem resposta" })
     }
+
+    fun dtcSummary(label: String, reads: List<Obd.DtcRead>): String = "$label: " + reads.filter { it.status == QueryStatus.OK }
+        .joinToString("; ") { "${it.mode}@${it.ecu} ${it.codes.joinToString(" ").ifEmpty { "nenhum" }}" }.ifEmpty { "sem resposta" }
 
     /** Grava o resumo em texto ao lado dos CSVs. */
     fun writeSummary(lines: List<String>) = File(dir, "resumo.txt").writeText(lines.joinToString("\n") + "\n")
 
     /** Uma linha da tabela larga. Coluna sem celula vira NOT_SAMPLED; nunca desalinha. */
     @Synchronized
-    fun row(cells: Map<String, Cell>, wallMs: Long = clock.wallMs(), ms: Long = elapsedMs()) {
+    fun row(cells: Map<String, Cell>, wallMs: Long = clock.wallMs(), ms: Long = elapsedMs(), quality: String = "OK",
+            attempt: String? = attemptId) {
         if (closed) return
         val unknown = cells.keys - columns.map { it.id }.toSet()
         require(unknown.isEmpty()) { "colunas desconhecidas: $unknown" }
-        val out = mutableListOf(Csv.iso(wallMs), ms.toString(), attemptId ?: "")
+        val out = mutableListOf(Csv.iso(wallMs), ms.toString(), attempt ?: "", quality)
         for (c in columns) {
             val cell = cells[c.id] ?: Cell(null, QueryStatus.NOT_SAMPLED)
             out.add(if (cell.status == QueryStatus.OK) Csv.value(cell.value) else "")
             out.add(cell.status.name)
         }
-        check(out.size == 3 + 2 * columns.size)
+        check(out.size == 4 + 2 * columns.size)
         wide.write(Csv.line(out)); wide.newLine()
         rows++
         flush()
@@ -206,16 +224,40 @@ class Session internal constructor(
         if (i >= 0 && windows[i].endMs == null) windows[i] = windows[i].copy(endMs = elapsedMs())
     }
 
-    /** Registra se o motor pegou na tentativa [attempt] (ver [Outcome]). */
+    /**
+     * Registra se o motor pegou na tentativa [attempt] (ver [Outcome]). Se a gravacao ja terminou, o resultado
+     * e acrescentado ao eventos.csv e ao sessao.properties e o resumo e refeito.
+     */
     @Synchronized
     fun setOutcome(attempt: String, outcome: String) {
         val i = windows.indexOfLast { it.id == attempt }
         if (i < 0) return
         windows[i] = windows[i].copy(outcome = outcome)
-        if (closed) return
-        events.write(Csv.line(listOf(Csv.iso(clock.wallMs()), elapsedMs().toString(), "ATTEMPT_RESULT", attempt, outcome)))
-        events.newLine()
-        flush()
+        val line = Csv.line(listOf(Csv.iso(clock.wallMs()), elapsedMs().toString(), "ATTEMPT_RESULT", attempt,
+            outcome + if (closed) " (informado depois do fim da gravação)" else ""))
+        if (!closed) {
+            events.write(line); events.newLine(); flush()
+            return
+        }
+        runCatching { File(dir, "eventos.csv").appendText(line + "\n") }
+        props["resultado_$attempt"] = outcome
+        if (outcome != Outcome.STARTED) props["protegida"] = props.getProperty("protegida") ?: "tentativa $attempt $outcome"
+        runCatching { saveProps() }
+        summaryProvider?.let { p -> runCatching { writeSummary(p()) } }
+    }
+
+    /** Acrescenta metadados em sessao.properties. */
+    @Synchronized
+    fun putMeta(m: Map<String, String>) {
+        props.putAll(m)
+        runCatching { saveProps() }
+    }
+
+    /** Marca a sessao como evidencia importante: a limpeza automatica nao apaga (ver [Retention]). */
+    @Synchronized
+    fun protect(reason: String) {
+        if (props.getProperty("protegida") == null) props["protegida"] = reason
+        if (closed) runCatching { saveProps() }
     }
 
     /** Ultima tentativa marcada (aberta ou fechada). */
@@ -232,6 +274,10 @@ class Session internal constructor(
     fun close(reason: String, complete: Boolean = true) {
         if (closed) return
         attemptId?.let { event("ATTEMPT_ENDED", "fim da sessão"); endWindow(it); attemptId = null }
+        for (w in windows) if (w.outcome != null) props["resultado_${w.id}"] = w.outcome
+        windows.firstOrNull { it.outcome == Outcome.NOT_STARTED || it.outcome == Outcome.INCONCLUSIVE }
+            ?.let { if (props.getProperty("protegida") == null) props["protegida"] = "tentativa ${it.id} ${it.outcome}" }
+        if (!complete && props.getProperty("protegida") == null) props["protegida"] = "gravação incompleta"
         event("SESSION_END", reason)
         closed = true
         listOf(wide, long, events).forEach { runCatching { it.close() } }
@@ -244,23 +290,33 @@ class Session internal constructor(
 
     override fun close() = close("encerrada")
 
-    private fun saveProps() {
-        val tmp = File(dir, "sessao.properties.tmp")
-        FileOutputStream(tmp).use { props.store(it, "Car Scan") }
-        tmp.renameTo(File(dir, "sessao.properties"))
-    }
+    private fun saveProps() = writeProps(File(dir, "sessao.properties"), props)
 
     companion object {
         const val STATUS_RECORDING = "RECORDING"
         const val STATUS_COMPLETE = "COMPLETE"
         const val STATUS_INCOMPLETE = "INCOMPLETE"
         val FILES = listOf("dados.csv", "amostras.csv", "eventos.csv", "falhas.csv", "resumo.txt", "sessao.properties")
+
+        /** Grava num temporario e troca de uma vez: nunca deixa o arquivo pela metade. Lanca erro se nao conseguir. */
+        fun writeProps(f: File, p: Properties) {
+            val tmp = File(f.parentFile, f.name + ".tmp")
+            FileOutputStream(tmp).use { out -> p.store(out, "Car Scan"); out.fd.sync() }
+            try {
+                java.nio.file.Files.move(tmp.toPath(), f.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+            } catch (e: Exception) {
+                java.nio.file.Files.move(tmp.toPath(), f.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            }
+        }
     }
 }
 
 /** Resumo de uma sessao ja gravada em disco. */
 data class SessionInfo(
     val dir: File, val id: String, val kind: String, val status: String, val endReason: String?, val exported: Boolean,
+    /** Motivo para a limpeza automatica nao apagar (tentativa que nao pegou, perda da ECU, incompleta). */
+    val protectedReason: String? = null,
 )
 
 /** Guarda as sessoes na area privada do app (uma pasta por sessao; nunca sobrescreve). */
@@ -284,14 +340,14 @@ class SessionStore(val root: File, private val clock: Clock = Clock.SYSTEM) {
         if (!f.exists()) return null
         val p = Properties().apply { FileInputStream(f).use { load(it) } }
         return SessionInfo(dir, p.getProperty("session_id", dir.name), p.getProperty("kind", ""),
-            p.getProperty("status", ""), p.getProperty("end_reason"), p.getProperty("exported") != null)
+            p.getProperty("status", ""), p.getProperty("end_reason"), p.getProperty("exported") != null, p.getProperty("protegida"))
     }
 
     private fun updateProps(dir: File, change: (Properties) -> Unit) {
         val f = File(dir, "sessao.properties")
         val p = Properties().apply { FileInputStream(f).use { load(it) } }
         change(p)
-        FileOutputStream(f).use { p.store(it, "Car Scan") }
+        Session.writeProps(f, p)
     }
 
     /** Registra que a sessao foi copiada para Downloads. */
@@ -311,6 +367,7 @@ class SessionStore(val root: File, private val clock: Clock = Clock.SYSTEM) {
             p["status"] = Session.STATUS_INCOMPLETE
             p["end_reason"] = reason
             p["recovered"] = Csv.iso(clock.wallMs())
+            if (p.getProperty("protegida") == null) p["protegida"] = "gravação interrompida"
         }
         File(s.dir, "eventos.csv").appendText(
             Csv.line(listOf(Csv.iso(clock.wallMs()), "", "SESSION_RECOVERED", "", "sessão interrompida; dados preservados")) + "\n")

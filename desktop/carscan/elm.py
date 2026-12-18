@@ -1,4 +1,5 @@
 """Comunicacao com o ELM327: um comando em voo, status estruturado e validacao dos quadros."""
+import re
 import time
 from dataclasses import dataclass, field
 from enum import Enum
@@ -70,6 +71,8 @@ ERRORS = ("NO DATA", "UNABLE TO CONNECT", "CAN ERROR", "BUS ERROR", "BUS BUSY", 
           "ERROR", "?", "FB ERROR", "DATA ERROR", "BUFFER FULL", "<RX ERROR")
 BUS_ERRORS = ("UNABLE TO CONNECT", "CAN ERROR", "BUS ERROR", "BUS BUSY", "FB ERROR", "DATA ERROR", "<RX ERROR")
 ADAPTER_ERRORS = ("STOPPED", "BUFFER FULL", "ERROR", "?")
+ID_REGEX = re.compile(r"ELM|STN|OBD|V\d")
+QUIET_MS = 10
 
 
 def text_status(lines):
@@ -155,6 +158,9 @@ class Elm327:
         self.ecu_responded = False
         self._needs_resync = False
         self._failed_resyncs = 0
+        self.id_text = None          # texto do ATI: marca inequivoca de fronteira na ressincronizacao
+        self.ecu_signature = ""      # resposta ao 0100: nao misturar capacidades de outra central
+        self._carry = ""             # bytes depois de um prompt, no mesmo pacote
 
     @property
     def is_can11(self):
@@ -165,44 +171,86 @@ class Elm327:
 
     # -- transporte ---------------------------------------------------------
     def _drain(self):
-        return self.t.read_available().decode("ascii", "ignore")
+        out, self._carry = self._carry, ""
+        return out + self.t.read_available().decode("ascii", "ignore")
 
     def _read_until_prompt(self, timeout_ms):
+        """Le ate o primeiro '>' ou o prazo. O que vier depois do prompt no mesmo pacote fica guardado como orfao."""
         buf = ""
+
+        def feed(text):
+            nonlocal buf
+            i = text.find(">")
+            if i < 0:
+                buf += text
+                return False
+            buf += text[:i + 1]
+            self._carry += text[i + 1:]
+            return True
+        if self._carry:
+            c, self._carry = self._carry, ""
+            if feed(c):
+                return buf, True
         end = self.clock() + timeout_ms * 1_000_000
         while self.clock() < end:
             chunk = self.t.read_available()
             if chunk:
-                buf += chunk.decode("ascii", "ignore")
-                if ">" in buf:
+                if feed(chunk.decode("ascii", "ignore")):
                     return buf, True
             else:
                 time.sleep(0.002)
         return buf, False
 
-    def _resync(self):
-        """Depois de um comando sem prompt: espera o prompt pendente ou envia ATI (so leitura)."""
+    def _is_id_text(self, text):
+        if self.id_text:
+            return self.id_text in text
+        return bool(ID_REGEX.search(text.upper()))
+
+    def _resync(self, orphan):
+        """Depois de um comando sem prompt: espera o prompt pendente; envia ATI e so considera o canal limpo
+        quando chega a identificacao do adaptador seguida de prompt (prompt sem ela e do comando anterior);
+        depois exige um instante de silencio. Tres falhas seguidas = TransportError (reconectar)."""
         if not self._needs_resync:
             return ""
-        orphan, ok = self._read_until_prompt(self.resync_ms)
-        if not ok:
+        got = ""
+        if ">" not in orphan:
+            more, _ = self._read_until_prompt(self.resync_ms)
+            got += more
+        ok, tries = False, 0
+        while not ok and tries < 2:
+            tries += 1
             self.t.write(b"ATI\r")
-            more, ok = self._read_until_prompt(self.resync_ms * 2)
-            orphan += more
+            end = self.clock() + self.resync_ms * 2 * 1_000_000
+            while not ok:
+                left = (end - self.clock()) // 1_000_000
+                if left <= 0:
+                    break
+                chunk, prompt = self._read_until_prompt(left)
+                got += chunk
+                if not prompt:
+                    break
+                if self._is_id_text(chunk):
+                    ok = True
+        if ok:
+            time.sleep(QUIET_MS / 1000)
+            tail = self._drain()
+            got += tail
+            if ">" in tail:
+                ok = False  # chegou mais um prompt: fronteira incerta
         if ok:
             self._needs_resync = False
             self._failed_resyncs = 0
-            time.sleep(0.005)
-            orphan += self._drain()
         else:
             self._failed_resyncs += 1
             if self._failed_resyncs >= 3:
-                raise TransportError(f"adaptador não responde (sem prompt após {self._failed_resyncs} ressincronizações)")
-        return orphan
+                raise TransportError(f"adaptador não responde (sem fronteira segura após {self._failed_resyncs} ressincronizações)")
+        return got
 
     def exchange(self, cmd, timeout_ms=5000):
         orphan = self._drain()
-        orphan += self._resync()
+        if ">" in orphan:
+            self._needs_resync = True  # prompt solto sem comando pendente: so segue depois de ressincronizar
+        orphan += self._resync(orphan)
         if self._needs_resync:
             t = self.clock()
             return Exchange(cmd, [], False, t, t, " ".join(orphan.replace(">", " ").split()))
@@ -251,11 +299,16 @@ class Elm327:
             if not any(l.upper().endswith("OK") for l in r):
                 issues.append(f"{c}: {' '.join(r) or 'sem resposta'}")
         version = " ".join(self.send("ATI"))
+        v = version.strip()
+        self.id_text = v if len(v) >= 4 and ID_REGEX.search(v.upper()) else None
         first = self.send("0100", 10000)
         dpn = "".join(self.send("ATDPN")).upper().strip()
         self.protocol = dpn[1:] if len(dpn) == 2 and dpn[0] == "A" else dpn
         self.is_can = self.protocol in ("6", "7", "8", "9", "A", "B", "C")
-        self.ecu_responded = any(v and v[0] == 0x41 for v in self.parse(first).values())
+        ok = [(k, d) for k, d in sorted(self.parse(first).items(), key=lambda kv: (kv[0] != "7E8", kv[0]))
+              if len(d) >= 6 and d[0] == 0x41 and d[1] == 0x00]
+        self.ecu_responded = bool(ok)
+        self.ecu_signature = f"{ok[0][0]}:" + "".join(f"{b:02X}" for b in ok[0][1][:6]) if ok else ""
         self.init_issues = issues
         return version, first
 
@@ -291,8 +344,13 @@ class Elm327:
         return self.parse_detailed(lines)[0]
 
     def parse_detailed(self, lines):
-        """Bytes por modulo + problemas de integridade (quadro truncado, ISO-TP fora de ordem)."""
+        """Bytes por modulo + problemas de integridade: quadro truncado, ISO-TP fora de ordem, quadro consecutivo
+        sem mensagem em andamento, quadro unico no meio de mensagem, mais de uma resposta do mesmo modulo, byte
+        invalido e checksum errado (protocolos nao CAN). Modulo com problema fica fora das respostas."""
         out, issues, frames = {}, {}, {}
+
+        def hx(t):
+            return int(t, 16) if len(t) == 2 and all(c in "0123456789ABCDEF" for c in t) else None
         for line in lines:
             up = line.upper()
             if any(up.startswith(e) for e in ERRORS):
@@ -300,51 +358,78 @@ class Elm327:
             toks = up.split()
             if not toks:
                 continue
-            try:
-                if self.is_can:
-                    if len(toks[0]) == 3:
-                        frames.setdefault(toks[0], []).append([int(t, 16) for t in toks[1:]])
-                    elif len(toks) > 4:
-                        frames.setdefault("".join(toks[:4]), []).append([int(t, 16) for t in toks[4:]])
+            if self.is_can:
+                if len(toks[0]) == 3 and all(c in "0123456789ABCDEF" for c in toks[0]):
+                    ecu, data = toks[0], toks[1:]
+                elif len(toks) > 4 and all(hx(t) is not None for t in toks[:4]):
+                    ecu, data = "".join(toks[:4]), toks[4:]
                 else:
-                    b = [int(t, 16) for t in toks]
-                    if len(b) < 5:
-                        continue
-                    out.setdefault(f"{b[2]:02X}", []).extend(b[3:-1])
-            except ValueError:
-                continue
+                    continue
+                b = [hx(t) for t in data]
+                if any(x is None for x in b):
+                    issues.setdefault(ecu, f"byte inválido na resposta: {line}")
+                    continue
+                frames.setdefault(ecu, []).append(b)
+            else:
+                b = [hx(t) for t in toks]
+                if any(x is None for x in b) or len(b) < 5:
+                    continue
+                ecu = f"{b[2]:02X}"
+                if sum(b[:-1]) & 0xFF != b[-1]:
+                    issues.setdefault(ecu, f"checksum errado: {line}")
+                    continue
+                out.setdefault(ecu, []).extend(b[3:-1])
         for ecu, fl in frames.items():
-            payload, length, next_seq, issue = [], None, 1, None
+            if ecu in issues:
+                continue
+            messages, payload, length, in_progress, next_seq, issue = [], [], 0, False, 1, None
             for f in fl:
+                if issue:
+                    break
                 if not f:
                     continue
                 kind = f[0] >> 4
                 if kind == 0:
                     n = f[0] & 0x0F
-                    if n == 0 or len(f) - 1 < n:
+                    if in_progress:
+                        issue = "quadro único no meio de uma mensagem de vários quadros"
+                    elif n == 0 or n > 7 or len(f) - 1 < n:
                         issue = f"quadro truncado: declarou {n} bytes, chegaram {len(f) - 1}"
-                    length, payload = n, f[1:1 + n]
+                    else:
+                        messages.append(f[1:1 + n])
                 elif kind == 1:
-                    if len(f) < 2:
+                    if in_progress:
+                        issue = "novo primeiro quadro antes de terminar a mensagem anterior"
+                    elif len(f) < 2:
                         issue = "primeiro quadro incompleto"
-                        continue
-                    length, payload, next_seq = ((f[0] & 0x0F) << 8) | f[1], f[2:], 1
+                    else:
+                        length = ((f[0] & 0x0F) << 8) | f[1]
+                        if length < 8:
+                            issue = f"primeiro quadro com tamanho inválido ({length})"
+                        payload, next_seq, in_progress = list(f[2:]), 1, True
                 elif kind == 2:
                     seq = f[0] & 0x0F
-                    if length is None:
-                        issue = "quadro consecutivo sem primeiro quadro"
+                    if not in_progress:
+                        issue = "quadro consecutivo sem mensagem em andamento"
                     elif seq != next_seq:
                         issue = f"sequência ISO-TP fora de ordem (esperado {next_seq}, veio {seq})"
-                    next_seq = (seq + 1) & 0x0F
-                    payload = payload + f[1:]
+                    else:
+                        next_seq = (seq + 1) & 0x0F
+                        payload += f[1:]
+                        if len(payload) >= length:
+                            messages.append(payload[:length])
+                            in_progress = False
                 else:
                     issue = f"PCI desconhecido {f[0]:02X}"
-            if issue is None and length is not None and len(payload) < length:
+            if issue is None and in_progress:
                 issue = f"resposta truncada: {len(payload)} de {length} bytes"
+            finals = [m for m in messages if not (len(m) >= 3 and m[0] == 0x7F and m[2] == 0x78)]
+            if issue is None and len(finals) > 1:
+                issue = "mais de uma resposta do mesmo módulo"
             if issue:
                 issues[ecu] = issue
-            else:
-                out[ecu] = payload[:length] if length is not None else payload
+            elif finals or messages:
+                out[ecu] = (finals or messages)[-1]
         return out, issues
 
     def query(self, cmd, timeout_ms=5000):

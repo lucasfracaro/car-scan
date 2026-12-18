@@ -89,7 +89,7 @@ class CrankCaptureTest(TmpCase):
         s, cap = self.capture(elm)
         cap.run(until_rows(s, 10))
         head = parse_csv(os.path.join(s.dir, "dados.csv"))[0]
-        self.assertEqual(3 + 2 * len(crank.columns(caps(DIDS))), len(head))
+        self.assertEqual(4 + 2 * len(crank.columns(caps(DIDS))), len(head))
         rows = wide_rows(s.dir)
         (r2014,) = sampled(rows, "did_2014_0_8")
         self.assertEqual("", r2014["Camshaft top dead center synchronization"])
@@ -244,7 +244,7 @@ class CrankCaptureTest(TmpCase):
         self.assertIn("0100", cmds)
         self.assertIn("ATSH7E0", cmds)
         t = text_of(report)
-        self.assertIn("ATENÇÃO: a ECU parou de responder (010C e 0100) durante esta tentativa", t)
+        self.assertIn("ATENÇÃO: a ECU parou de responder (010C e 0100, confirmado) durante esta tentativa", t)
         self.assertIn("Não conclui defeito da ECU", t)
 
     def test_t13_stop_in_the_middle_of_a_cycle_writes_complete_row_and_closes_file(self):
@@ -307,7 +307,7 @@ class CrankCaptureTest(TmpCase):
         s, cap = self.capture(elm, clock=StepClock(50))
         report = cap.run(lambda: n["i"] < 3)
         self.assertEqual(["5 -> 7"], [e[4] for e in events(s) if e[2] == "SYNC_COUNTER_CHANGE"])
-        self.assertEqual([5.0, 5.0, 7.0], [p.value for p in report.loss_counter])
+        self.assertEqual([5.0, 7.0], [p.value for p in report.loss_counter])  # primeiro valor e cada mudança
         self.assertIn("mudou de 5 para 7", text_of(report))
 
     def test_t16_sync_counter_decrease_is_treated_as_reset_not_loss(self):
@@ -331,7 +331,7 @@ class CrankCaptureTest(TmpCase):
         _, elm = connected_elm(lambda c: "NO DATA" if c == "222014" else base(c))
         s, cap = self.capture(elm, clock=StepClock(10))
         report = cap.run(until_rows(s, 400))
-        self.assertEqual(400, len(report.rpm))
+        self.assertEqual(400, report.rpm_total)
         ok, bad = report.channel_reads["2016"], report.channel_reads["2014"]
         self.assertLess(bad * 3, ok, f"2016={ok} 2014={bad}")
 

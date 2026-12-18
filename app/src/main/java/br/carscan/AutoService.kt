@@ -20,6 +20,25 @@ import android.os.PowerManager
 import java.io.File
 import java.util.UUID
 
+/**
+ * Dono unico do adaptador: a tela (conexao manual) ou o servico automatico. So um usa o Bluetooth por vez,
+ * e o dono so libera depois de fechar o socket e a sessao.
+ */
+object AdapterOwner {
+    @Volatile var owner: String? = null
+        private set
+
+    @Synchronized
+    fun tryAcquire(who: String): Boolean {
+        if (owner != null && owner != who) return false
+        owner = who
+        return true
+    }
+
+    @Synchronized
+    fun release(who: String) { if (owner == who) owner = null }
+}
+
 /** Preferencias guardadas no aparelho. */
 class Prefs(ctx: Context) {
     private val sp = ctx.getSharedPreferences("carscan", Context.MODE_PRIVATE)
@@ -63,6 +82,12 @@ class AutoService : Service() {
         when (intent?.action) {
             ACTION_STOP -> { Prefs(this).autoEnabled = false; shutdown(); stopSelf(); return START_NOT_STICKY }
             ACTION_MARK -> { mark(); return START_STICKY }
+            ACTION_OUTCOME -> {
+                val id = intent.getStringExtra(EXTRA_ATTEMPT)
+                val o = intent.getStringExtra(EXTRA_OUTCOME)
+                if (id != null && o != null) { recorder?.setOutcome(id, o); update("Tentativa $id: ${outcomeLabel(o)}") }
+                return START_STICKY
+            }
         }
         startInForeground()
         if (thread == null) start()
@@ -77,8 +102,9 @@ class AutoService : Service() {
 
     private fun start() {
         if (Build.VERSION.SDK_INT >= 31 && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
-            update("Sem permissão de Bluetooth: abra o app e toque em Conectar"); return
+            fail("Sem permissão de Bluetooth: abra o app e toque em Conectar"); return
         }
+        if (!AdapterOwner.tryAcquire(OWNER)) { fail("O adaptador está em uso na tela do app: desconecte e ligue o automático de novo"); return }
         enabled = true
         val prefs = Prefs(this)
         val store = SessionStore(File(filesDir, "sessions"))
@@ -98,7 +124,7 @@ class AutoService : Service() {
         wake = (getSystemService(POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "carscan:auto")
             .apply { setReferenceCounted(false) }
         thread = Thread({
-            try { rec.runLoop() } finally { closeSocket(); stopSelf() }
+            try { rec.runLoop() } finally { closeSocket(); AdapterOwner.release(OWNER); stopSelf() }
         }, "carscan-auto").apply { start() }
     }
 
@@ -110,16 +136,18 @@ class AutoService : Service() {
         if (!adapter.isEnabled) { update("Bluetooth do celular desligado"); return null }
         closeSocket()
         val dev = adapter.getRemoteDevice(mac)
-        val s = try {
-            dev.createRfcommSocketToServiceRecord(spp).also { it.connect() }
-        } catch (e: Exception) {
-            try { dev.createInsecureRfcommSocketToServiceRecord(spp).also { it.connect() } } catch (e2: Exception) { return null }
+        // o socket fica visivel antes do connect() (bloqueante): Desligar consegue cancelar a conexao pendente
+        fun attempt(make: () -> BluetoothSocket): BluetoothSocket? {
+            val s = runCatching { make() }.getOrNull() ?: return null
+            socket = s
+            return try { s.connect(); s } catch (e: Exception) { runCatching { s.close() }; socket = null; null }
         }
-        if (!enabled) { runCatching { s.close() }; return null }
-        socket = s
+        val s = attempt { dev.createRfcommSocketToServiceRecord(spp) }
+            ?: (if (enabled) attempt { dev.createInsecureRfcommSocketToServiceRecord(spp) } else null)
+            ?: return null
+        if (!enabled) { closeSocket(); return null }
         val e = Elm327(s.inputStream, s.outputStream)
-        e.init()
-        return e
+        return try { e.init(); e } catch (ex: Exception) { closeSocket(); null }
     }
 
     /** Segura o processador acordado so com o adaptador conectado (no carro); procurando, deixa o celular dormir. */
@@ -130,10 +158,20 @@ class AutoService : Service() {
 
     private fun closeSocket() { runCatching { socket?.close() }; socket = null }
 
+    private fun fail(text: String) {
+        Prefs(this).autoEnabled = false
+        running = false
+        update(text)
+        stopSelf()
+    }
+
     private fun mark() {
-        val s = recorder?.current ?: run { update("Nada gravando agora: a central ainda não respondeu"); return }
-        val id = s.toggleAttempt()
-        update(if (id != null) "Tentativa $id marcada: toque de novo ao soltar a chave" else "Fim da tentativa ${s.lastAttempt?.id}")
+        val rec = recorder ?: run { update("Automático ainda iniciando"); return }
+        when (val m = rec.mark()) {
+            is AutoRecorder.Mark.Started -> update("Tentativa ${m.id} marcada: toque de novo ao soltar a chave")
+            is AutoRecorder.Mark.Ended -> update("Fim da tentativa ${m.id}: o motor pegou?", askOutcome = m.id)
+            AutoRecorder.Mark.Armed -> update("Partida marcada: a gravação começa já (ou na próxima conexão); toque de novo ao soltar a chave")
+        }
     }
 
     private fun shutdown() {
@@ -148,13 +186,15 @@ class AutoService : Service() {
         super.onDestroy()
     }
 
-    private fun update(text: String) {
+    private fun update(text: String, askOutcome: String? = null) {
         lastStatus = text
         statusListener?.invoke(text)
-        (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).notify(NOTIF_ID, notification(text))
+        (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).notify(NOTIF_ID, notification(text, askOutcome))
     }
 
-    private fun notification(text: String): Notification {
+    private fun outcomeLabel(o: String) = when (o) { Outcome.STARTED -> "pegou"; Outcome.NOT_STARTED -> "não pegou"; else -> "inconclusiva" }
+
+    private fun notification(text: String, askOutcome: String? = null): Notification {
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= 26 && nm.getNotificationChannel(CHANNEL) == null)
             nm.createNotificationChannel(NotificationChannel(CHANNEL, "Gravação automática", NotificationManager.IMPORTANCE_LOW))
@@ -163,19 +203,31 @@ class AutoService : Service() {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         @Suppress("DEPRECATION")
         val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CHANNEL) else Notification.Builder(this)
-        return b.setContentTitle("Car Scan: gravação automática")
+        b.setContentTitle("Car Scan: gravação automática")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_menu_compass)
             .setOngoing(true)
             .setContentIntent(open)
-            .addAction(Notification.Action.Builder(null, "Marcar partida", pi(ACTION_MARK, 1)).build())
-            .addAction(Notification.Action.Builder(null, "Desligar", pi(ACTION_STOP, 2)).build())
-            .build()
+        if (askOutcome != null) {
+            fun out(label: String, o: String, code: Int) = Notification.Action.Builder(null, label, PendingIntent.getService(this, code,
+                Intent(this, AutoService::class.java).setAction(ACTION_OUTCOME).putExtra(EXTRA_ATTEMPT, askOutcome).putExtra(EXTRA_OUTCOME, o),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)).build()
+            b.addAction(out("Pegou", Outcome.STARTED, 3)).addAction(out("Não pegou", Outcome.NOT_STARTED, 4))
+                .addAction(out("Inconclusivo", Outcome.INCONCLUSIVE, 5))
+        } else {
+            b.addAction(Notification.Action.Builder(null, "Marcar partida", pi(ACTION_MARK, 1)).build())
+                .addAction(Notification.Action.Builder(null, "Desligar", pi(ACTION_STOP, 2)).build())
+        }
+        return b.build()
     }
 
     companion object {
         const val ACTION_STOP = "br.carscan.STOP"
         const val ACTION_MARK = "br.carscan.MARK"
+        const val ACTION_OUTCOME = "br.carscan.OUTCOME"
+        const val EXTRA_ATTEMPT = "attempt"
+        const val EXTRA_OUTCOME = "outcome"
+        const val OWNER = "auto"
         private const val CHANNEL = "auto"
         private const val NOTIF_ID = 1
         @Volatile var running = false

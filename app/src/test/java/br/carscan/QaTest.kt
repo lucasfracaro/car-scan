@@ -195,7 +195,7 @@ class QaTest {
         }
         val c = caps(emptyList())
         val s = SessionStore(tmp.root).start("partida", CrankProfile.columns(c))
-        CrankCapture(elm, s, c, FAST, dtcSnapshots = true).run(untilRows(s, 2))
+        CrankCapture(elm, s, c, FAST, dtcSnapshots = true).run(untilRows(s, 12))
         val rows = csv(s.dir, "falhas.csv").drop(1)
         assertTrue(rows.toString(), rows.any { it[2] == "inicio" && it[3] == "03" && it[4] == "7E8" && it[6] == "P0335" })
         assertTrue(rows.any { it[2] == "inicio" && it[3] == "0A" && it[5] == "NO_DATA" })
