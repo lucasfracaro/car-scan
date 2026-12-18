@@ -1,464 +1,423 @@
 #!/usr/bin/env python3
 """
-car_scan - leitor OBD2 para adaptadores ELM327 (Bluetooth, USB ou Wi-Fi).
+car_scan - leitor OBD2 para adaptadores ELM327 (Bluetooth, USB ou Wi-Fi). Mesma logica do app Android.
 
 Exemplos:
-  python obd_scan.py --port COM5 info        # tensao, protocolo, VIN, status da luz de injecao
-  python obd_scan.py --port COM5 dtc         # codigos de falha (gravados, pendentes, permanentes)
-  python obd_scan.py --port COM5 freeze      # "foto" dos sensores no momento da falha
-  python obd_scan.py --port COM5 live --csv log.csv   # sensores ao vivo + gravacao
-  python obd_scan.py --port COM5 partida     # grava rpm/tensao durante a partida (carro que nao pega)
-  python obd_scan.py --port COM5 renault     # sinais Renault Duster (sincronismo, bomba, etc.)
-  python obd_scan.py --port COM5 modules     # procura outros modulos (ABS, airbag, cambio...)
-  python obd_scan.py --port COM5 raw         # comandos livres (AT, modo 21/22...)
+  python obd_scan.py --port COM5 info              # tensao, protocolo, VIN, status da luz de injecao
+  python obd_scan.py --port COM5 dtc               # codigos de falha (gravados, pendentes, permanentes)
+  python obd_scan.py --port COM5 freeze            # "foto" dos sensores no momento da falha
+  python obd_scan.py --port COM5 live              # sensores ao vivo (grava em disco)
+  python obd_scan.py --port COM5 preparar          # com o carro funcionando: descobre os sinais da partida
+  python obd_scan.py --port COM5 partida           # grava a partida; Enter marca o giro
+  python obd_scan.py --port COM5 varredura         # descobre todos os sinais (para o modo automatico)
+  python obd_scan.py --port COM5 auto --dias 7     # grava sozinho toda vez que o carro for ligado
+  python obd_scan.py --port COM5 testar-adaptador  # sinais de clone e se o adaptador faz o que o programa precisa
+  python obd_scan.py --port COM5 renault           # sinais Renault Duster (sincronismo, bomba, etc.)
+  python obd_scan.py --port COM5 modules           # procura outros modulos (ABS, airbag, cambio...)
+  python obd_scan.py --port COM5 raw               # comandos livres (AT, modo 21/22...)
+  python obd_scan.py sessoes                       # lista as gravacoes guardadas
 
 --port aceita: COM5 (Windows), /dev/rfcomm0 (Linux), /dev/tty.OBDII (Mac)
 ou socket://192.168.0.10:35000 (ELM327 Wi-Fi / simulador).
+
+Gravacoes: uma pasta por sessao em --pasta (padrao: ~/CarScan/sessoes), com dados.csv, amostras.csv,
+eventos.csv, falhas.csv, resumo.txt e sessao.properties. Tudo vai para o disco a cada ciclo.
+Somente leitura no carro: nenhum teste de atuador, escrita ou apagamento automatico de falhas
+(o comando 'clear' existe, mas so roda depois de voce digitar APAGAR).
 """
 import argparse
-import csv
-import datetime as dt
+import os
+import platform
+import shutil
+import signal
 import sys
+import threading
 import time
 
-try:
-    import serial
-except ImportError:
-    sys.exit("Falta o pyserial. Instale com:  pip install pyserial")
+from carscan import adapter_check, crank, discovery, obd
+from carscan.auto import AutoRecorder, AutoSettings
+from carscan.elm import Elm327, QueryStatus, SerialTransport, TransportError
+from carscan.obd import PIDS, RENAULT_BY_DID, fmt
+from carscan.session import Cell, Column, Outcome, SessionStore
+
+DEFAULT_HOME = os.path.join(os.path.expanduser("~"), "CarScan")
 
 
 # ----------------------------------------------------------------------------
-# Comunicacao com o ELM327
+# Infraestrutura
 # ----------------------------------------------------------------------------
-ELM_ERRORS = ("NO DATA", "UNABLE TO CONNECT", "CAN ERROR", "BUS ERROR", "BUS BUSY",
-              "STOPPED", "ERROR", "?", "FB ERROR", "DATA ERROR", "BUFFER FULL", "<RX ERROR")
+class Stop:
+    """Ctrl+C pede parada limpa (fecha os arquivos). Um segundo Ctrl+C interrompe na hora."""
+
+    def __init__(self):
+        self.requested = False
+        self._old = None
+
+    def __enter__(self):
+        def handler(sig, frame):
+            if self.requested:
+                raise KeyboardInterrupt
+            self.requested = True
+            print("\nParando... (Ctrl+C de novo para sair na hora)")
+        self._old = signal.signal(signal.SIGINT, handler)
+        return self
+
+    def __exit__(self, *a):
+        signal.signal(signal.SIGINT, self._old)
+
+    def running(self):
+        return not self.requested
 
 
-class ELM327:
-    def __init__(self, port, baud=38400, timeout=5.0, verbose=False):
-        self.verbose = verbose
-        self.ser = serial.serial_for_url(port, baudrate=baud, timeout=0.1)
-        self.timeout = timeout
-        self.protocol = None      # numero do protocolo (ATDPN)
-        self.is_can = False
+def open_elm(args):
+    """Abre a porta e inicializa o ELM327. Devolve (elm, versao, resposta do 0100)."""
+    elm = Elm327(SerialTransport(args.port, args.baud), verbose=args.verbose)
+    try:
+        version, first = elm.init()
+    except Exception:
+        elm.close()
+        raise
+    return elm, version, first
 
-    def close(self):
+
+class Connector:
+    """Abre o adaptador de novo apos uma queda, fechando antes a porta antiga (no Windows a COM nao abre duas vezes)."""
+
+    def __init__(self, args, elm=None, quiet=False):
+        self.args, self.elm, self.quiet, self.version = args, elm, quiet, ""
+
+    def __call__(self):
+        if self.elm is not None:
+            self.elm.close()
+            self.elm = None
+        if not self.quiet:
+            print("Conexão caiu; tentando reconectar...")
         try:
-            self.ser.close()
-        except Exception:
-            pass
+            self.elm, self.version, _ = open_elm(self.args)
+        except (OSError, TransportError):
+            return None
+        except Exception as e:
+            if type(e).__name__ != "SerialException":
+                raise
+            return None
+        if not self.quiet:
+            print("Reconectado.")
+        return self.elm
 
-    def send(self, cmd, timeout=None):
-        """Envia um comando e devolve as linhas de resposta (sem o prompt '>')."""
-        timeout = timeout or self.timeout
-        self.ser.reset_input_buffer()
-        self.ser.write((cmd + "\r").encode("ascii"))
-        buf = b""
-        end = time.time() + timeout
-        while time.time() < end:
-            chunk = self.ser.read(256)
-            if chunk:
-                buf += chunk
-                if b">" in buf:
-                    break
-        text = buf.decode("ascii", errors="ignore").replace(">", "")
-        lines = [l.strip() for l in text.replace("\r", "\n").split("\n")]
-        lines = [l for l in lines if l and l != cmd and not l.startswith("SEARCHING")
-                 and not l.startswith("BUS INIT")]
-        if self.verbose:
-            print(f"  >> {cmd}  <<  {lines}")
-        return lines
 
-    def init(self):
-        self.send("ATZ", timeout=3)          # reset
-        time.sleep(0.5)
-        for c in ("ATE0", "ATL0", "ATS1", "ATH1", "ATAT1", "ATSP0"):
-            self.send(c)
-        version = " ".join(self.send("ATI"))
-        # forca a deteccao do protocolo com um pedido simples
-        r = self.send("0100", timeout=10)
-        dpn = "".join(self.send("ATDPN")).upper().lstrip("A")
-        self.protocol = dpn
-        self.is_can = dpn in ("6", "7", "8", "9", "A", "B", "C")
-        return version, r
+def meta(elm, args, version):
+    return {"protocol": elm.protocol, "adapter": version, "port": args.port,
+            "device": platform.node(), "os": f"{platform.system()} {platform.release()}", "programa": "desktop"}
 
-    def protocol_name(self):
-        return " ".join(self.send("ATDP"))
 
-    def battery_voltage(self):
-        r = self.send("ATRV")
-        if r:
+def store_of(args):
+    return SessionStore(args.pasta)
+
+
+def cache_of(args):
+    return discovery.DiscoveryCache(os.path.join(os.path.dirname(os.path.abspath(args.pasta)), "capacidades.properties"))
+
+
+def recover(store):
+    for s in store.recover_incomplete():
+        print(f"Gravação interrompida recuperada (dados preservados): {s.dir}")
+
+
+class AttemptKeys:
+    """Le o teclado numa thread: Enter liga/desliga a marcacao de tentativa; ao fechar pergunta se pegou."""
+
+    def __init__(self, get_session):
+        self.get_session = get_session
+        self.pending = None
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+
+    def start(self):
+        self.thread.start()
+        return self
+
+    def _loop(self):
+        while True:
             try:
-                return float(r[0].upper().replace("V", ""))
-            except ValueError:
-                pass
-        return None
-
-    # -- parser de respostas ------------------------------------------------
-    def parse(self, lines):
-        """Agrupa os bytes de dados por modulo (ECU). Devolve {ecu: [bytes]}."""
-        out = {}
-        frames = {}
-        for line in lines:
-            up = line.upper()
-            if any(up.startswith(e) for e in ELM_ERRORS):
+                line = sys.stdin.readline()
+            except Exception:
+                return
+            if not line:
+                return
+            s = self.get_session()
+            if s is None or s.closed:
                 continue
-            toks = up.split()
-            if not toks:
-                continue
-            try:
-                if self.is_can:
-                    if len(toks[0]) == 3:            # CAN 11 bits: "7E8 06 41 00 ..."
-                        ecu, data = toks[0], [int(t, 16) for t in toks[1:]]
-                    else:                             # CAN 29 bits: "18 DA F1 10 ..."
-                        ecu = "".join(toks[:4])
-                        data = [int(t, 16) for t in toks[4:]]
-                    frames.setdefault(ecu, []).append(data)
-                else:                                 # ISO9141/KWP/J1850: 3 bytes header + dados + checksum
-                    b = [int(t, 16) for t in toks]
-                    ecu = f"{b[2]:02X}"
-                    out.setdefault(ecu, []).extend(b[3:-1])
-            except ValueError:
-                continue
-        # remontagem ISO-TP (mensagens com varios quadros)
-        for ecu, fl in frames.items():
-            payload, length = [], None
-            for f in fl:
-                if not f:
+            ans = line.strip().lower()
+            if self.pending:
+                o = {"p": Outcome.STARTED, "n": Outcome.NOT_STARTED, "i": Outcome.INCONCLUSIVE}.get(ans[:1])
+                if o is None:
+                    print("Responda p (pegou), n (não pegou) ou i (inconclusivo) e Enter.")
                     continue
-                kind = f[0] >> 4
-                if kind == 0:                         # quadro unico
-                    length = f[0] & 0x0F
-                    payload = f[1:1 + length]
-                elif kind == 1:                       # primeiro quadro
-                    length = ((f[0] & 0x0F) << 8) | f[1]
-                    payload = f[2:]
-                elif kind == 2:                       # quadro consecutivo
-                    payload += f[1:]
-            if length is not None:
-                payload = payload[:length]
-            out[ecu] = payload
-        return out
-
-    def query(self, cmd, timeout=None):
-        return self.parse(self.send(cmd, timeout))
-
-
-# ----------------------------------------------------------------------------
-# Decodificacao dos PIDs padrao (modo 01 / 02)
-# ----------------------------------------------------------------------------
-def _u16(d):
-    return d[0] * 256 + d[1]
-
-
-PIDS = {
-    # pid: (nome, unidade, nbytes, funcao)
-    0x04: ("Carga do motor", "%", 1, lambda d: d[0] * 100 / 255),
-    0x05: ("Temp. liquido arrefecimento", "C", 1, lambda d: d[0] - 40),
-    0x06: ("Correcao combustivel curta B1", "%", 1, lambda d: d[0] * 100 / 128 - 100),
-    0x07: ("Correcao combustivel longa B1", "%", 1, lambda d: d[0] * 100 / 128 - 100),
-    0x08: ("Correcao combustivel curta B2", "%", 1, lambda d: d[0] * 100 / 128 - 100),
-    0x09: ("Correcao combustivel longa B2", "%", 1, lambda d: d[0] * 100 / 128 - 100),
-    0x0A: ("Pressao combustivel", "kPa", 1, lambda d: d[0] * 3),
-    0x0B: ("Pressao coletor (MAP)", "kPa", 1, lambda d: d[0]),
-    0x0C: ("Rotacao", "rpm", 2, lambda d: _u16(d) / 4),
-    0x0D: ("Velocidade", "km/h", 1, lambda d: d[0]),
-    0x0E: ("Avanco de ignicao", "graus", 1, lambda d: d[0] / 2 - 64),
-    0x0F: ("Temp. ar admissao", "C", 1, lambda d: d[0] - 40),
-    0x10: ("Fluxo de ar (MAF)", "g/s", 2, lambda d: _u16(d) / 100),
-    0x11: ("Posicao borboleta", "%", 1, lambda d: d[0] * 100 / 255),
-    0x1F: ("Tempo desde partida", "s", 2, lambda d: _u16(d)),
-    0x21: ("Distancia com luz acesa", "km", 2, lambda d: _u16(d)),
-    0x22: ("Pressao flauta (rel.)", "kPa", 2, lambda d: _u16(d) * 0.079),
-    0x23: ("Pressao flauta", "kPa", 2, lambda d: _u16(d) * 10),
-    0x2C: ("EGR comandado", "%", 1, lambda d: d[0] * 100 / 255),
-    0x2D: ("Erro EGR", "%", 1, lambda d: d[0] * 100 / 128 - 100),
-    0x2E: ("Purga canister comandada", "%", 1, lambda d: d[0] * 100 / 255),
-    0x2F: ("Nivel de combustivel", "%", 1, lambda d: d[0] * 100 / 255),
-    0x30: ("Aquecimentos desde apagar codigos", "", 1, lambda d: d[0]),
-    0x31: ("Distancia desde apagar codigos", "km", 2, lambda d: _u16(d)),
-    0x33: ("Pressao barometrica", "kPa", 1, lambda d: d[0]),
-    0x3C: ("Temp. catalisador B1S1", "C", 2, lambda d: _u16(d) / 10 - 40),
-    0x3D: ("Temp. catalisador B2S1", "C", 2, lambda d: _u16(d) / 10 - 40),
-    0x42: ("Tensao do modulo (ECU)", "V", 2, lambda d: _u16(d) / 1000),
-    0x43: ("Carga absoluta", "%", 2, lambda d: _u16(d) * 100 / 255),
-    0x44: ("Lambda comandado", "", 2, lambda d: _u16(d) * 2 / 65536),
-    0x45: ("Borboleta relativa", "%", 1, lambda d: d[0] * 100 / 255),
-    0x46: ("Temp. ambiente", "C", 1, lambda d: d[0] - 40),
-    0x47: ("Borboleta B", "%", 1, lambda d: d[0] * 100 / 255),
-    0x49: ("Pedal acelerador D", "%", 1, lambda d: d[0] * 100 / 255),
-    0x4A: ("Pedal acelerador E", "%", 1, lambda d: d[0] * 100 / 255),
-    0x4C: ("Atuador borboleta comandado", "%", 1, lambda d: d[0] * 100 / 255),
-    0x52: ("Percentual de etanol", "%", 1, lambda d: d[0] * 100 / 255),
-    0x5C: ("Temp. oleo", "C", 1, lambda d: d[0] - 40),
-    0x5E: ("Consumo combustivel", "L/h", 2, lambda d: _u16(d) / 20),
-}
-# sondas lambda convencionais: tensao (0 a 1,275 V) + correcao
-for i, pid in enumerate(range(0x14, 0x1C)):
-    b, s = i // 4 + 1, i % 4 + 1
-    PIDS[pid] = (f"Sonda lambda B{b}S{s} tensao", "V", 2, lambda d: d[0] / 200)
-# sondas lambda banda larga (tensao)
-for i, pid in enumerate(range(0x24, 0x2C)):
-    PIDS[pid] = (f"Sonda banda larga {i + 1} tensao", "V", 4, lambda d: _u16(d[2:4]) * 8 / 65536)
-
-FUEL_SYS = {1: "malha aberta (frio)", 2: "malha fechada (usando sonda)", 4: "malha aberta (carga/corte)",
-            8: "malha aberta (falha no sistema)", 16: "malha fechada (falha na sonda)"}
-
-
-def decode_pid(pid, data):
-    if pid in PIDS:
-        name, unit, n, fn = PIDS[pid]
-        if len(data) >= n:
-            return name, round(fn(data[:n]), 3), unit
-    if pid == 0x03 and data:
-        return "Sistema de combustivel", FUEL_SYS.get(data[0], hex(data[0])), ""
-    if pid == 0x01 and len(data) >= 4:
-        mil = "ACESA" if data[0] & 0x80 else "apagada"
-        return "Luz de injecao / n. de codigos", f"{mil}, {data[0] & 0x7F} codigo(s)", ""
-    return None
-
-
-# ----------------------------------------------------------------------------
-# Funcoes de alto nivel
-# ----------------------------------------------------------------------------
-def first_ecu(resp, mode_byte):
-    """Devolve (ecu, dados) da primeira resposta valida; prefere o motor (7E8)."""
-    items = sorted(resp.items(), key=lambda kv: (kv[0] != "7E8", kv[0]))
-    for ecu, data in items:
-        if data and data[0] == mode_byte:
-            return ecu, data
-    return None, None
-
-
-def supported_pids(elm, mode=1):
-    pids = set()
-    base = 0
-    while True:
-        cmd = f"{mode:02X}{base:02X}" + ("00" if mode == 2 else "")
-        _, data = first_ecu(elm.query(cmd), 0x40 + mode)
-        if not data:
-            break
-        bits = data[2:6] if mode == 1 else data[3:7]
-        if len(bits) < 4:
-            break
-        mask = int.from_bytes(bytes(bits), "big")
-        for i in range(32):
-            if mask & (1 << (31 - i)):
-                pids.add(base + i + 1)
-        if base + 0x20 not in pids or base >= 0xC0:
-            break
-        base += 0x20
-    return sorted(p for p in pids if p % 0x20 != 0)
-
-
-def read_pid(elm, pid, mode=1):
-    cmd = f"{mode:02X}{pid:02X}" + ("00" if mode == 2 else "")
-    _, data = first_ecu(elm.query(cmd), 0x40 + mode)
-    if not data:
-        return None
-    payload = data[2:] if mode == 1 else data[3:]
-    return decode_pid(pid, payload)
-
-
-def dtc_to_str(b1, b2):
-    letter = "PCBU"[b1 >> 6]
-    return f"{letter}{(b1 >> 4) & 3}{b1 & 0x0F:X}{b2:02X}"
-
-
-def read_dtcs(elm, mode):
-    resp = elm.query(f"{mode:02X}")
-    result = {}
-    for ecu, data in resp.items():
-        if not data or data[0] != 0x40 + mode:
-            continue
-        body = data[2:] if elm.is_can else data[1:]   # no CAN vem um byte com a quantidade
-        codes = []
-        for i in range(0, len(body) - 1, 2):
-            if body[i] == 0 and body[i + 1] == 0:
+                s.set_outcome(self.pending, o)
+                print(f">>> Tentativa {self.pending}: {o}")
+                self.pending = None
                 continue
-            codes.append(dtc_to_str(body[i], body[i + 1]))
-        result[ecu] = codes
-    return result
+            aid = s.toggle_attempt()
+            if aid:
+                print(f">>> GIRO MARCADO ({aid}). Enter de novo ao soltar a chave.")
+            else:
+                last = s.last_attempt
+                self.pending = last.id if last else None
+                print(">>> Fim da marcação. O motor pegou? p = pegou, n = não pegou, i = inconclusivo (Enter)")
 
 
-def read_vin(elm):
-    _, data = first_ecu(elm.query("0902", timeout=5), 0x49)
-    if not data:
-        return None
-    chars = bytes(b for b in data[3:] if 32 < b < 127).decode("ascii", "ignore")
-    return chars[-17:] if len(chars) >= 17 else chars or None
+def take(s, cells, cid, unit, q, value):
+    s.sample(cid, unit, q.status, value, q)
+    cells[cid] = Cell(value, q.status)
+    if q.status == QueryStatus.TRANSPORT_ERROR:
+        raise TransportError(q.error or "porta")
+
+
+def record(elm, args, version, kind, cols, body):
+    """Abre uma sessao antes de ler e garante que ela seja fechada, mesmo se a comunicacao cair."""
+    store = store_of(args)
+    recover(store)
+    s = store.start(kind, cols, meta(elm, args, version))
+    reason, complete = "parado pelo usuário", True
+    try:
+        with Stop() as stop:
+            body(s, stop)
+    except KeyboardInterrupt:
+        reason = "interrompido (Ctrl+C)"
+    except Exception as e:
+        complete = False
+        io = isinstance(e, (TransportError, OSError))
+        reason = f"conexão perdida: {e}" if io else f"erro: {e}"
+        s.event("DISCONNECT" if io else "ERROR", repr(e))
+        print(f"Erro: {e}. As leituras até aqui foram salvas.")
+    finally:
+        s.close(reason, complete)
+        print(f"\nGravado em {s.dir}")
+    return s
 
 
 # ----------------------------------------------------------------------------
 # Comandos
 # ----------------------------------------------------------------------------
-def cmd_info(elm, args):
+def cmd_info(elm, args, version):
     print(f"Protocolo:        {elm.protocol_name()}")
-    v = elm.battery_voltage()
-    print(f"Tensao bateria:   {v} V  (medida no pino 16 pelo ELM327)")
+    q, v = elm.adapter_voltage()
+    print(f"Tensao bateria:   {fmt(v) if v is not None else q.status} V  (medida no pino 16 pelo ELM327)")
     if v is not None:
         if v < 12.2:
             print("                  -> baixa com motor desligado (bateria fraca/descarregada?)")
         elif v > 14.8:
             print("                  -> alta: verificar regulador do alternador")
-    print(f"VIN (chassi):     {read_vin(elm) or 'nao informado'}")
-    st = read_pid(elm, 0x01)
-    if st:
-        print(f"{st[0]}: {st[1]}")
-    fs = read_pid(elm, 0x03)
-    if fs:
-        print(f"{fs[0]}: {fs[1]}")
-    pids = supported_pids(elm)
+    print(f"VIN (chassi):     {obd.read_vin(elm) or 'nao informado'}")
+    for pid in (0x01, 0x03):
+        r = obd.query_pid(elm, pid)
+        print(f"{r.reading[0]}: {r.reading[1]}" if r.reading else f"01{pid:02X}: {r.status}")
+    pids = obd.supported_pids(elm)
     print(f"\nPIDs suportados pela ECU do motor ({len(pids)}):")
     for p in pids:
-        name = PIDS.get(p, ("(sem decodificacao)",))[0]
-        print(f"  01{p:02X}  {name}")
+        print(f"  01{p:02X}  {PIDS.get(p, ('(sem decodificacao)',))[0]}")
 
 
-def cmd_dtc(elm, args):
-    for mode, label in ((3, "GRAVADOS (confirmados)"), (7, "PENDENTES (falha detectada, ainda nao confirmada)"),
-                        (0x0A, "PERMANENTES")):
-        res = read_dtcs(elm, mode)
-        print(f"\nCodigos {label}:")
-        if not res:
-            print("  (sem resposta / nao suportado)")
-        for ecu, codes in res.items():
-            print(f"  modulo {ecu}: {', '.join(codes) if codes else 'nenhum'}")
+def cmd_dtc(elm, args, version):
+    labels = {"03": "GRAVADOS (confirmados)", "07": "PENDENTES (falha detectada, ainda nao confirmada)",
+              "0A": "PERMANENTES", "0101": "STATUS DA LUZ DE INJECAO"}
+    last = None
+    for r in obd.dtc_snapshot(elm, 5000):
+        if r.mode != last:
+            print(f"\n{labels[r.mode]}:")
+            last = r.mode
+        if r.status != QueryStatus.OK:
+            print(f"  sem resposta ({r.status}{': ' + r.error if r.error else ''})")
+        else:
+            print(f"  modulo {r.ecu}: {', '.join(r.codes) if r.codes else 'nenhum'}")
+    print("\nDica: use também 'modules' para ver falhas do imobilizador, ABS etc.")
 
 
-def cmd_freeze(elm, args):
-    _, data = first_ecu(elm.query("020200"), 0x42)
+def cmd_freeze(elm, args, version):
+    data = obd.first_ecu(elm.query("020200"), 0x42)
     if not data or len(data) < 5 or (data[3] == 0 and data[4] == 0):
         print("Nenhum freeze frame gravado.")
         return
-    print(f"Freeze frame gerado pelo codigo {dtc_to_str(data[3], data[4])}:")
-    for p in supported_pids(elm, mode=2):
-        r = read_pid(elm, p, mode=2)
+    print(f"Freeze frame gerado pelo codigo {obd.dtc_to_str(data[3], data[4])}:")
+    for p in obd.supported_pids(elm, mode=2):
+        r = obd.read_pid(elm, p, mode=2)
         if r:
-            print(f"  {r[0]:<36} {r[1]} {r[2]}")
+            print(f"  {r[0]:<36} {fmt(r[1])} {r[2]}")
 
 
-def cmd_live(elm, args):
+def cmd_live(elm, args, version):
     if args.pids:
         pids = [int(p, 16) for p in args.pids.split(",")]
     else:
-        pids = [p for p in supported_pids(elm) if p in PIDS or p == 0x03]
+        pids = [p for p in obd.supported_pids(elm) if p in PIDS or p == 0x03]
+    cols = [Column("tensao_adaptador", "Tensão adaptador ATRV", "V")] + [
+        Column(f"pid_01{p:02X}", PIDS.get(p, ("Sistema combustivel" if p == 0x03 else f"01{p:02X}",))[0],
+               PIDS[p][1] if p in PIDS else "") for p in pids]
     print(f"Lendo {len(pids)} sensores. Ctrl+C para parar.")
-    writer, fh = None, None
-    if args.csv:
-        fh = open(args.csv, "w", newline="", encoding="utf-8")
-        writer = csv.writer(fh, delimiter=";")
-        header = ["hora", "bateria_V"] + [f"{PIDS.get(p, (f'01{p:02X}',))[0]}" for p in pids]
-        writer.writerow(header)
-    try:
-        while True:
+
+    def body(s, stop):
+        while stop.running():
             t0 = time.time()
-            vbat = elm.battery_voltage()
-            row = [dt.datetime.now().strftime("%H:%M:%S.%f")[:-3], vbat]
-            lines = [f"{'Tensao bateria (ATRV)':<36} {vbat} V"]
-            for p in pids:
-                r = read_pid(elm, p)
-                row.append(r[1] if r else "")
-                if r:
-                    lines.append(f"{r[0]:<36} {r[1]} {r[2]}")
-            if writer:
-                writer.writerow(row)
-                fh.flush()
-            print("\033[2J\033[H" + f"car_scan - ao vivo ({time.time() - t0:.1f}s por ciclo)\n")
+            wall, ms = s.wall_ms(), s.elapsed_ms()
+            cells, lines = {}, []
+            try:
+                q, v = elm.adapter_voltage()
+                take(s, cells, "tensao_adaptador", "V", q, v)
+                lines.append(f"{'Tensao bateria (ATRV)':<36} {fmt(v) if v is not None else q.status} V")
+                for p, col in zip(pids, cols[1:]):
+                    if not stop.running():
+                        break
+                    r = obd.query_pid(elm, p)
+                    take(s, cells, col.id, col.unit, r.query, r.reading[1] if r.reading else None)
+                    lines.append(f"{col.label:<36} {fmt(r.reading[1]) if r.reading else r.status} {col.unit if r.reading else ''}")
+            finally:
+                s.row(cells, wall, ms)
+            print("\033[2J\033[H" + f"car_scan - ao vivo ({time.time() - t0:.1f}s por ciclo, Ctrl+C para parar)\n")
             print("\n".join(lines))
-            time.sleep(max(0, args.interval - (time.time() - t0)))
-    except KeyboardInterrupt:
-        pass
-    finally:
-        if fh:
-            fh.close()
-            print(f"\nGravado em {args.csv}")
+            left = args.interval - (time.time() - t0)
+            if left > 0:
+                time.sleep(left)
+
+    s = record(elm, args, version, "aovivo", cols, body)
+    if args.csv:
+        shutil.copyfile(os.path.join(s.dir, "dados.csv"), args.csv)
+        print(f"Copiado para {args.csv}")
 
 
-def cmd_crank(elm, args):
-    """Grava RPM, tensao e temperaturas o mais rapido possivel durante a partida."""
-    pids = [0x0C, 0x05, 0x0F, 0x11]
-    fname = args.csv or f"partida_{dt.datetime.now():%Y%m%d_%H%M%S}.csv"
-    print("Modo PARTIDA: com a chave ligada (motor parado), de a partida agora.")
-    print(f"Gravando em {fname}. Ctrl+C para parar.\n")
-    print(f"{'hora':<13}{'bateria V':>10}{'rpm':>8}{'agua C':>8}{'ar C':>7}{'borb %':>8}")
-    max_rpm, min_v, n = 0, 99.0, 0
-    with open(fname, "w", newline="", encoding="utf-8") as fh:
-        w = csv.writer(fh, delimiter=";")
-        w.writerow(["hora", "bateria_V", "rpm", "temp_agua_C", "temp_ar_C", "borboleta_pct"])
-        try:
-            while True:
-                v = elm.battery_voltage()
-                vals = []
-                for p in pids:
-                    r = read_pid(elm, p)
-                    vals.append(r[1] if r else "")
-                t = dt.datetime.now().strftime("%H:%M:%S.%f")[:-3]
-                w.writerow([t, v] + vals)
-                fh.flush()
-                n += 1
-                if v:
-                    min_v = min(min_v, v)
-                if isinstance(vals[0], (int, float)):
-                    max_rpm = max(max_rpm, vals[0])
-                print(f"{t:<13}{v or '':>10}" + "".join(f"{str(x):>8}" for x in vals))
-        except KeyboardInterrupt:
-            pass
-    print(f"\nResumo: {n} leituras, tensao minima {min_v} V, rpm maximo {max_rpm}.")
-    if max_rpm == 0:
-        print("RPM ficou em 0: a central NAO viu o motor girar -> suspeita do sensor de rotacao (CKP).")
-    elif max_rpm < 400:
-        print("RPM de partida presente e o motor nao pegou -> sensor de rotacao OK; suspeitar de combustivel/ignicao.")
-    if min_v < 9.6:
-        print("Tensao caiu abaixo de 9,6 V na partida: bateria/cabos fracos podem atrapalhar.")
+def cmd_prepare(elm, args, version):
+    print("Preparando o modo Partida (somente leitura). Ideal: motor funcionando ou chave ligada.\n")
+    c = discovery.run(elm, read_vin=True)
+    if not cache_of(args).save(c):
+        print("Atenção: esta preparação achou menos sinais que a anterior (ou não terminou). "
+              "A anterior foi mantida; esta ficou guardada à parte.")
+    print(f"Protocolo {c.protocol}. PIDs de partida suportados: " +
+          ", ".join(f"01{p:02X}" for p in discovery.CRANK_PIDS if p in c.pids or p == 0x0C))
+    print(f"Sinais Renault que responderam ({len(c.dids)}):")
+    for d in c.dids:
+        for sig in RENAULT_BY_DID.get(d, []):
+            print(f"  22{d}  {sig.name}")
+    if c.failed:
+        print("Não responderam (não serão lidos na Partida):")
+        for k, v in c.failed.items():
+            print(f"  {k}: {v}")
+    print("\nPronto. O modo partida vai usar essa lista e já começar gravando.")
 
 
-def _load_renault():
-    import json, os
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "renault_duster_pids.json")
-    with open(path, encoding="utf-8") as f:
-        return json.load(f)
+def cmd_full_scan(elm, args, version):
+    print("Varredura completa (somente leitura). Com o carro funcionando; pode levar até 1 minuto...\n")
+    c = discovery.run(elm, timeout_ms=400, budget_ms=90_000, read_vin=True, full=True)
+    saved = cache_of(args).save(c, discovery.SLOT_FULL)
+    print(f"PIDs padrão: {len(c.pids)}. Sinais Renault que responderam: {len(c.dids)} de {len(RENAULT_BY_DID)}.")
+    for d in c.dids:
+        for sig in RENAULT_BY_DID.get(d, []):
+            print(f"  22{d}  {sig.name}")
+    if not saved:
+        print("Esta varredura achou menos sinais que a anterior; a anterior foi mantida.")
+    print("\nO modo automático vai usar essa lista.")
 
 
-def _rdecode(sig, data):
-    bix, ln = sig["bix"], sig["len"]
-    if (bix + ln + 7) // 8 > len(data):
-        return None
-    raw = 0
-    for i in range(ln):
-        b = bix + i
-        raw = (raw << 1) | ((data[b // 8] >> (7 - b % 8)) & 1)
-    if sig["sign"] and raw & (1 << (ln - 1)):
-        raw -= 1 << ln
-    return round(raw * sig["mul"] / sig["div"] + sig["add"], 3)
+def cmd_check_adapter(elm, args, version):
+    print("Testando o adaptador (só comandos de leitura)...\n")
+    for line in adapter_check.run(elm).lines():
+        print(line)
 
 
-def cmd_renault(elm, args):
+def cmd_crank(elm, args, version):
+    c = cache_of(args).get(elm.protocol)
+    if c is None:
+        print("Sem preparação salva: gravando só rotação e tensão, para não perder o início da partida.\n"
+              "Rode 'preparar' com o carro funcionando para incluir os outros sinais.")
+        c = discovery.Capabilities.minimal(elm.protocol)
+    if elm.is_can11 and c.dids and not obd.select_renault(elm):
+        print("Aviso: o adaptador não confirmou o cabeçalho 7E0.")
+    store = store_of(args)
+    recover(store)
+    m = meta(elm, args, version)
+    m["capacidades"] = c.saved_at
+    s = store.start("partida", crank.columns(c), m)
+    s.event("PROFILE", f"Partida rápida; DIDs {' '.join(c.dids)}; sem resposta: " +
+            " ".join(f"{k}={v}" for k, v in c.failed.items()))
+    names = [sig.name for d in c.dids for sig in RENAULT_BY_DID.get(d, [])]
+    print("MODO PARTIDA / VIGIA (gravando em disco)\n"
+          "Pode deixar ligado enquanto desliga e religa o carro: a ECU sumir com a chave desligada é normal.\n"
+          "1. Aperte Enter no momento em que girar a chave.\n"
+          "2. Aperte Enter de novo ao soltar e responda se pegou (p/n/i).\n"
+          "3. Ctrl+C quando terminar.\n" + (f"Sinais Renault: {', '.join(names)}\n" if names else ""))
+    AttemptKeys(lambda: s).start()
+    conn = Connector(args, elm)
+    with Stop() as stop:
+        report = crank.CrankCapture(elm, s, c, reconnect=conn, dtc_snapshots=True).run(stop.running, print)
+    print("")
+    for line in report.summary():
+        print(line)
+    print(f"\nGravado em {s.dir}")
+    if conn.elm is not None and conn.elm is not elm:
+        conn.elm.close()
+
+
+def cmd_renault(elm, args, version):
     """Sinais especificos da injecao Renault Duster (OBDb, CC BY-SA 4.0)."""
-    db = _load_renault()
-    print(f"Fonte: {db['source']}")
-    elm.send(f"ATSH{db['header']}")
-    elm.send(f"ATCRA{db['rx']}")
-    by_did = {}
-    for s in db["signals"]:
-        by_did.setdefault(s["did"], []).append(s)
-    for did, sigs in by_did.items():
-        d = elm.query(f"22{did}", timeout=1.5).get(db["rx"])
-        if not d or len(d) < 4 or d[0] != 0x62 or f"{d[1]:02X}{d[2]:02X}" != did:
-            continue
-        for s in sigs:
-            print(f"  22{did}  {s['name']:<50} {_rdecode(s, d[3:])} {s['unit']}")
-    elm.send("ATAR")
-    elm.send("ATSH7DF")
+    if not elm.is_can11:
+        print(f"Os comandos Renault só funcionam em rede CAN 11 bits (protocolo {elm.protocol}).")
+        return
+    print("Procurando sinais Renault na injeção (7E0)...\nFonte: OBDb/Renault-Duster, CC BY-SA 4.0")
+    obd.select_renault(elm)
+    ok = []
+    for did in RENAULT_BY_DID:
+        r = obd.query_renault(elm, did)
+        if r.status == QueryStatus.TRANSPORT_ERROR:
+            raise TransportError(r.query.error or "porta")
+        if r.status == QueryStatus.OK:
+            ok.append(did)
+    print(f"{len(ok)} de {len(RENAULT_BY_DID)} comandos responderam.")
+    if not ok:
+        print("A central do seu carro não respondeu a esses comandos.")
+        obd.reset_headers(elm)
+        return
+    sigs = [sig for d in ok for sig in RENAULT_BY_DID[d]]
+    cols = [Column(crank.sig_id(sig), sig.name, sig.unit) for sig in sigs]
+    if args.once:
+        for did in ok:
+            r = obd.query_renault(elm, did)
+            for sig in RENAULT_BY_DID[did]:
+                x = r.values.get(sig)
+                print(f"  22{did}  {sig.name:<50} {fmt(x) if x is not None else r.status_of(sig)} {sig.unit}")
+        obd.reset_headers(elm)
+        return
+
+    def body(s, stop):
+        while stop.running():
+            t0 = time.time()
+            wall, ms = s.wall_ms(), s.elapsed_ms()
+            cells, lines = {}, []
+            try:
+                for did in ok:
+                    if not stop.running():
+                        break
+                    r = obd.query_renault(elm, did)
+                    for sig in RENAULT_BY_DID[did]:
+                        x = r.values.get(sig)
+                        st = r.status_of(sig)
+                        s.sample(crank.sig_id(sig), sig.unit, st, x, r.query)
+                        cells[crank.sig_id(sig)] = Cell(x, st)
+                        lines.append(f"{sig.name:<50} {fmt(x) if x is not None else st} {sig.unit}")
+                    if r.status == QueryStatus.TRANSPORT_ERROR:
+                        raise TransportError(r.query.error or "porta")
+            finally:
+                s.row(cells, wall, ms)
+            print("\033[2J\033[H" + f"RENAULT - INJEÇÃO ({time.time() - t0:.1f}s por ciclo, Ctrl+C para parar)\n")
+            print("\n".join(lines))
+            print("\nDados: OBDb (CC BY-SA 4.0)")
+
+    record(elm, args, version, "renault", cols, body)
+    obd.reset_headers(elm)
 
 
-# Enderecos CAN conhecidos de modulos Renault/Dacia (pedido -> resposta)
 RENAULT_MODULES = {
     "7E0": ("7E8", "Injecao (motor)"), "7E1": ("7E9", "Cambio automatico"),
     "740": ("760", "ABS/ESP"), "742": ("762", "Direcao eletrica"),
     "743": ("763", "Painel de instrumentos"), "744": ("764", "Ar-condicionado"),
-    "745": ("765", "UCH (carroceria)"), "752": ("772", "Airbag"),
-    "74D": ("76D", "Ajuda ao estacionamento"), "7DA": ("7DA", "Diagnostico/gateway"),
+    "745": ("765", "UCH (carroceria/imobilizador)"), "752": ("772", "Airbag"),
+    "74D": ("76D", "Sensor de estacionamento"),
 }
 
 
@@ -466,58 +425,54 @@ def _try_module(elm, tx, rx):
     elm.send(f"ATSH{tx}")
     elm.send(f"ATCRA{rx}")
     for req, ok in (("3E00", 0x7E), ("1081", 0x50), ("10C0", 0x50)):
-        resp = elm.query(req, timeout=1)
-        for ecu, data in resp.items():
+        for data in elm.query(req, 1000).values():
             if data and data[0] in (ok, 0x7F):
                 return True
     return False
 
 
 def _module_dtcs(elm):
-    """Tenta ler falhas pelos servicos KWP2000 (17/18) e UDS (19)."""
+    """Le falhas pelos servicos UDS (19) e KWP2000 (17/18) - somente leitura."""
     for req, pos in (("1902FF", 0x59), ("1902AF", 0x59), ("17FF00", 0x57), ("1800FF00", 0x58)):
-        resp = elm.query(req, timeout=2)
-        for ecu, data in resp.items():
+        for data in elm.query(req, 2000).values():
             if not data or data[0] != pos:
                 continue
             codes = []
-            if pos == 0x59:                           # UDS: 59 02 mascara [3 bytes DTC + status]...
+            if pos == 0x59:
                 body = data[3:]
                 for i in range(0, len(body) - 3, 4):
-                    codes.append(f"{dtc_to_str(body[i], body[i + 1])}-{body[i + 2]:02X} (status {body[i + 3]:02X})")
-            else:                                     # KWP: 57/58 n [2 bytes DTC + status]...
+                    codes.append(f"{obd.dtc_to_str(body[i], body[i + 1])}-{body[i + 2]:02X} (status {body[i + 3]:02X})")
+            else:
                 body = data[2:]
                 for i in range(0, len(body) - 2, 3):
-                    codes.append(f"{dtc_to_str(body[i], body[i + 1])} (status {body[i + 2]:02X})")
+                    codes.append(f"{obd.dtc_to_str(body[i], body[i + 1])} (status {body[i + 2]:02X})")
             return req, codes
     return None, None
 
 
-def cmd_modules(elm, args):
+def cmd_modules(elm, args, version):
     if not elm.is_can:
         print("A varredura de modulos so funciona em carros com rede CAN.")
         return
-    print("Procurando modulos (enderecos conhecidos Renault/Dacia + padrao OBD)...")
+    print("Procurando modulos (enderecos conhecidos Renault/Dacia)...")
     found = []
     for tx, (rx, name) in RENAULT_MODULES.items():
         ok = _try_module(elm, tx, rx)
-        print(f"  {tx}->{rx}  {name:<26} {'RESPONDEU' if ok else '-'}")
+        print(f"  {tx}->{rx}  {name:<30} {'RESPONDEU' if ok else '-'}")
         if ok:
             found.append((tx, rx, name))
     if args.full:
         print("Varredura completa 700-7F7 (demora alguns minutos)...")
-        known = set(RENAULT_MODULES)
+        elm.send("ATAR")
         for tx in range(0x700, 0x7F8):
             txs = f"{tx:03X}"
-            if txs in known:
+            if txs in RENAULT_MODULES:
                 continue
             elm.send(f"ATSH{txs}")
-            elm.send("ATAR")
-            resp = elm.query("3E00", timeout=0.5)
-            for ecu, data in resp.items():
+            for ecu, data in elm.query("3E00", 500).items():
                 if data and data[0] in (0x7E, 0x7F):
                     print(f"  {txs}->{ecu}  responde")
-                    found.append((txs, ecu, "desconhecido"))
+                    found.append((txs, ecu, f"modulo {txs}"))
     print("\nFalhas por modulo:")
     for tx, rx, name in found:
         elm.send(f"ATSH{tx}")
@@ -527,11 +482,10 @@ def cmd_modules(elm, args):
             print(f"  {name}: nao respondeu aos pedidos de falhas")
         else:
             print(f"  {name} (servico {req[:2]}): {', '.join(codes) if codes else 'nenhuma falha'}")
-    elm.send("ATAR")
-    elm.send("ATSH7DF")
+    obd.reset_headers(elm)
 
 
-def cmd_raw(elm, args):
+def cmd_raw(elm, args, version):
     print("Modo livre: digite comandos (ex.: ATRV, 0105, ATSH7E0, 2101, 22F190). 'sair' para terminar.")
     while True:
         try:
@@ -541,14 +495,13 @@ def cmd_raw(elm, args):
         if c.lower() in ("sair", "exit", "quit"):
             break
         if c:
-            lines = elm.send(c.replace(" ", "").upper())
-            print("\n".join(lines))
-            parsed = elm.parse(lines)
-            for ecu, data in parsed.items():
+            ex = elm.exchange(c.replace(" ", "").upper())
+            print("\n".join(ex.lines) + ("" if ex.prompt_received else "\n[sem resposta no prazo]"))
+            for ecu, data in elm.parse(ex.lines).items():
                 print(f"  [{ecu}] {' '.join(f'{b:02X}' for b in data)}")
 
 
-def cmd_clear(elm, args):
+def cmd_clear(elm, args, version):
     print("ATENCAO: apagar os codigos tambem apaga o freeze frame e os testes de prontidao.")
     print("Anote os codigos antes (comando 'dtc' e 'freeze').")
     if input("Digite APAGAR para confirmar: ").strip() != "APAGAR":
@@ -557,10 +510,50 @@ def cmd_clear(elm, args):
     print(elm.send("04"))
 
 
-def main():
-    ap = argparse.ArgumentParser(description="Leitor OBD2 para ELM327")
-    ap.add_argument("--port", required=True, help="COM5, /dev/rfcomm0 ou socket://host:porta")
+def cmd_sessions(args):
+    store = store_of(args)
+    recover(store)
+    items = store.list()
+    if not items:
+        print(f"Nenhuma gravação em {args.pasta}")
+        return
+    for s in items:
+        print(f"{s.id:<40} {s.status:<11} {s.end_reason or ''}")
+    print(f"\nPasta: {args.pasta}")
+
+
+def cmd_auto(args):
+    """Gravacao automatica: tenta abrir a porta a cada minuto, espera a central e grava ate o carro desligar."""
+    store = store_of(args)
+    recover(store)
+    cache = cache_of(args)
+    cfg = AutoSettings(retention_days=args.dias, max_bytes=args.mb * 1024 * 1024)
+    conn = Connector(args, quiet=True)
+
+    print(f"Modo automático: guarda {cfg.retention_days} dias / {args.mb} MB em {args.pasta}.\n"
+          "Deixe o adaptador no carro e este programa aberto; ele grava sozinho quando a central responder.\n"
+          "Enter marca o giro da partida (e pergunta se pegou). Ctrl+C desliga.\n")
+    print("Dica: rode 'varredura' uma vez com o carro funcionando para gravar todos os sinais.\n")
+    with Stop() as stop:
+        rec = AutoRecorder(conn, store, cache, lambda: cfg, stop.running,
+                           status=lambda t: print(f"[auto] {t}"),
+                           meta=lambda: {"adapter": conn.version, "port": args.port,
+                                         "device": platform.node(), "programa": "desktop"},
+                           on_report=lambda s, r: print("\n".join(r.summary()) + f"\nGravado em {s.dir}\n"),
+                           on_cycle=print if args.verbose else (lambda t: None))
+        AttemptKeys(lambda: rec.current).start()
+        try:
+            rec.run_loop()
+        finally:
+            if conn.elm is not None:
+                conn.elm.close()
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Leitor OBD2 para ELM327 (somente leitura)")
+    ap.add_argument("--port", help="COM5, /dev/rfcomm0 ou socket://host:porta")
     ap.add_argument("--baud", type=int, default=38400)
+    ap.add_argument("--pasta", default=os.path.join(DEFAULT_HOME, "sessoes"), help="onde guardar as gravações")
     ap.add_argument("-v", "--verbose", action="store_true", help="mostra os comandos trocados com o ELM327")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("info")
@@ -568,25 +561,42 @@ def main():
     sub.add_parser("freeze")
     lv = sub.add_parser("live")
     lv.add_argument("--pids", help="lista de PIDs em hexa, ex.: 0C,0D,05,42,14")
-    lv.add_argument("--csv", help="grava as leituras neste arquivo")
+    lv.add_argument("--csv", help="copia a tabela (dados.csv) para este arquivo no fim")
     lv.add_argument("--interval", type=float, default=0.5)
     md = sub.add_parser("modules")
     md.add_argument("--full", action="store_true", help="varre todos os enderecos 700-7F7")
-    cr = sub.add_parser("partida", help="grava rpm/tensao/temperaturas durante a partida")
-    cr.add_argument("--csv")
-    sub.add_parser("renault", help="sinais especificos da injecao Renault Duster (OBDb)")
+    sub.add_parser("partida", help="grava a partida (Enter marca o giro)")
+    sub.add_parser("preparar", help="com o carro funcionando: descobre os sinais para a partida")
+    sub.add_parser("varredura", help="descobre todos os sinais (usado pelo modo automatico)")
+    sub.add_parser("testar-adaptador", help="sinais de clone e compatibilidade do adaptador")
+    au = sub.add_parser("auto", help="grava sozinho sempre que o carro for ligado")
+    au.add_argument("--dias", type=int, default=7, choices=(3, 7, 15, 30), help="apaga gravações mais velhas que isso")
+    au.add_argument("--mb", type=int, default=500, choices=(200, 500, 1000, 2000), help="espaço máximo das gravações")
+    rn = sub.add_parser("renault", help="sinais especificos da injecao Renault Duster (OBDb)")
+    rn.add_argument("--once", action="store_true", help="le uma vez e sai, sem gravar")
     sub.add_parser("raw")
     sub.add_parser("clear")
-    args = ap.parse_args()
+    sub.add_parser("sessoes", help="lista as gravações guardadas")
+    args = ap.parse_args(argv)
 
-    elm = ELM327(args.port, args.baud, verbose=args.verbose)
+    if args.cmd == "sessoes":
+        return cmd_sessions(args)
+    if not args.port:
+        ap.error("--port é obrigatório para este comando")
+    if args.cmd == "auto":
+        return cmd_auto(args)
+
+    elm, version, first = open_elm(args)
     try:
-        version, first = elm.init()
         print(f"Adaptador: {version}")
-        if not elm.parse(first):
+        if elm.init_issues:
+            print("Aviso: o adaptador não confirmou: " + "; ".join(elm.init_issues))
+        if not elm.ecu_responded:
             print(f"Aviso: o carro nao respondeu ao pedido inicial ({' '.join(first)}). Ignicao ligada?")
-        {"info": cmd_info, "dtc": cmd_dtc, "freeze": cmd_freeze, "live": cmd_live,
-         "modules": cmd_modules, "partida": cmd_crank, "renault": cmd_renault, "raw": cmd_raw, "clear": cmd_clear}[args.cmd](elm, args)
+        {"info": cmd_info, "dtc": cmd_dtc, "freeze": cmd_freeze, "live": cmd_live, "modules": cmd_modules,
+         "partida": cmd_crank, "preparar": cmd_prepare, "varredura": cmd_full_scan,
+         "testar-adaptador": cmd_check_adapter, "renault": cmd_renault, "raw": cmd_raw,
+         "clear": cmd_clear}[args.cmd](elm, args, version)
     finally:
         elm.close()
 

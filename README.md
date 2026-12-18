@@ -77,12 +77,34 @@ ATPPS, ATIGN, ATRD). Também reconhece chips STN (OBDLink). Nada é gravado no a
 
 ## Programa para computador
 
-`desktop/obd_scan.py` faz o mesmo pelo terminal (Windows, Linux ou Mac). Requer `pip install pyserial`.
+`desktop/obd_scan.py` tem a mesma lógica do app Android, pelo terminal (Windows, Linux ou Mac):
+mesmos status por leitura, mesma gravação em disco, mesma análise prudente da partida, preparação,
+teste do adaptador e gravação automática. Requer Python 3.8+ e `pip install pyserial`.
 
 ```
-python desktop/obd_scan.py --port COM5 partida
-python desktop/obd_scan.py --port /dev/rfcomm0 renault
+python desktop/obd_scan.py --port COM5 testar-adaptador   # clone? faz o que o programa precisa?
+python desktop/obd_scan.py --port COM5 preparar           # com o carro funcionando (uma vez)
+python desktop/obd_scan.py --port COM5 partida            # Enter ao girar a chave, Enter ao soltar
+python desktop/obd_scan.py --port COM5 varredura          # todos os sinais (para o modo automático)
+python desktop/obd_scan.py --port COM5 auto --dias 7 --mb 500
+python desktop/obd_scan.py sessoes                        # lista as gravações
 ```
+
+`--port` aceita `COM5` (Windows, Bluetooth pareado ou USB), `/dev/rfcomm0` (Linux), `/dev/tty.OBDII` (Mac) ou
+`socket://192.168.0.10:35000` (ELM327 Wi-Fi). Outros comandos: `info`, `dtc`, `freeze`, `live`, `renault`,
+`modules`, `raw` e `clear` (este só apaga falhas depois de você digitar APAGAR; nenhum outro comando usa o modo 04).
+
+- **Gravações**: uma pasta por sessão em `~/CarScan/sessoes` (mude com `--pasta`), com os mesmos arquivos do app
+  (`dados.csv`, `amostras.csv`, `eventos.csv`, `falhas.csv`, `resumo.txt`, `sessao.properties`). Ctrl+C para e
+  fecha os arquivos; se o programa for fechado à força, a sessão é marcada como incompleta na próxima execução,
+  com os dados preservados.
+- **Partida**: lê a rotação em todo ciclo e os outros sinais intercalados por prioridade. Enter marca o início e o
+  fim do giro e o programa pergunta se pegou (p/n/i). Se a porta cair, tenta reconectar 3 vezes (1, 3 e 10 s).
+- **Automático**: deixe o notebook ligado no carro com o programa aberto. Ele tenta abrir a porta a cada minuto,
+  começa a gravar quando a central responde, fecha o arquivo depois de 30 min sem resposta e apaga as gravações
+  mais velhas que `--dias` (3, 7, 15 ou 30) ou além de `--mb` (200, 500, 1000 ou 2000).
+
+Testes: `cd desktop && python -m unittest discover -s tests -t .` (não precisam de adaptador nem de pyserial).
 
 ## Créditos
 
