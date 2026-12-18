@@ -75,7 +75,9 @@ class AutoService : Service() {
     private var recorder: AutoRecorder? = null
     private var lastStatus = "Iniciando"
     /** Tentativa esperando "pegou?" (chave global e nome curto): os botoes ficam em toda atualizacao ate a resposta. */
-    @Volatile private var pendingOutcome: Pair<String, String>? = null
+    /** Fila (a mais recente por ultimo, ate 5): respondida a mais recente, a notificacao pergunta a anterior. */
+    private val pendingOutcomes = ArrayDeque<Pair<String, String>>()
+    private val pendingOutcome: Pair<String, String>? get() = synchronized(pendingOutcomes) { pendingOutcomes.lastOrNull() }
     private var wake: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -88,9 +90,9 @@ class AutoService : Service() {
                 val id = intent.getStringExtra(EXTRA_ATTEMPT)
                 val o = intent.getStringExtra(EXTRA_OUTCOME)
                 if (id != null && o != null) {
-                    val label = pendingOutcome?.takeIf { it.first == id }?.second ?: id
+                    val label = synchronized(pendingOutcomes) { pendingOutcomes.firstOrNull { it.first == id }?.second } ?: id
                     val saved = recorder?.setOutcome(id, o) == true
-                    if (pendingOutcome?.first == id) pendingOutcome = null
+                    synchronized(pendingOutcomes) { pendingOutcomes.removeAll { it.first == id } }
                     update(if (saved) "Tentativa $label: ${outcomeLabel(o)} (gravado)" else "Tentativa $label: resultado NÃO gravado (gravação não encontrada)")
                 }
                 return START_STICKY
@@ -176,7 +178,14 @@ class AutoService : Service() {
         val rec = recorder ?: run { update("Automático ainda iniciando"); return }
         when (val m = rec.mark()) {
             is AutoRecorder.Mark.Started -> update("Tentativa ${m.id} marcada: toque de novo ao soltar a chave")
-            is AutoRecorder.Mark.Ended -> { pendingOutcome = m.key to m.id; update("Fim da tentativa ${m.id}: o motor pegou?") }
+            is AutoRecorder.Mark.Ended -> {
+                synchronized(pendingOutcomes) {
+                    pendingOutcomes.removeAll { it.first == m.key }
+                    pendingOutcomes.addLast(m.key to m.id)
+                    while (pendingOutcomes.size > 5) pendingOutcomes.removeFirst()
+                }
+                update("Fim da tentativa ${m.id}: o motor pegou?")
+            }
             AutoRecorder.Mark.Armed -> update("Partida marcada: a gravação começa já (ou na próxima conexão); toque de novo ao soltar a chave")
         }
     }

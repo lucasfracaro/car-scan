@@ -157,6 +157,7 @@ class CrankTiming:
     silent_poll_ms: int = 250
     silent_poll_slow_ms: int = None      # depois de silent_slow_after_ms de silencio, consulta mais devagar
     silent_slow_after_ms: int = 120_000
+    silent_probe_ms: int = 2_000          # com a ECU em silencio, reconfirma com 0100 (pode voltar antes do 010C)
     reconnect_delays_ms: tuple = (1000, 3000, 10000)
     max_backoff_ms: int = 30000
     close_after_silence_ms: int = None
@@ -188,7 +189,8 @@ class CrankCapture:
     Com full, usa o perfil completo so com o motor funcionando estavel e fora de tentativa; na partida, sem
     resposta ou com rotacao instavel, volta ao perfil enxuto. Tolera a ECU sumir e a porta cair."""
 
-    def __init__(self, elm, session, caps, timing=None, reconnect=None, sleep=None, full=False, dtc_snapshots=False):
+    def __init__(self, elm, session, caps, timing=None, reconnect=None, sleep=None, full=False, dtc_snapshots=False,
+                 better_profile=None):
         self.elm = elm
         self.session = session
         self.caps = caps
@@ -199,6 +201,15 @@ class CrankCapture:
         self.dtc_snapshots = dtc_snapshots
         # DIDs da preparacao suspensos: a reconexao achou outra ECU (identificacao diferente da preparacao)
         self.dids_suspended = False
+        # gravacao automatica: confirma a identidade da central durante a captura quando ela nao estava confirmada no
+        # inicio; os DIDs da preparacao esperam a confirmacao; better_profile(elm) True = ha perfil preparado para a
+        # central identificada, e a sessao fecha fora de tentativa para a proxima usa-lo
+        self.better_profile = better_profile
+        self.identity_pending = better_profile is not None and not (caps.ecu and caps.ecu == elm.ecu_signature)
+        self.dids_pending = self.identity_pending and bool(caps.dids)
+        self._last_identity_check = None
+        self.restart_for_profile = False
+        self._last_probe_ms = 0
         self._last_protocol_check = None
         lean_caps = replace(caps, dids=[d for d in caps.dids if d in _crank_dids()])
         self.lean = channels(lean_caps, False)
@@ -242,7 +253,7 @@ class CrankCapture:
         """Canal mais atrasado; o ainda nao lido conta como lido um periodo antes do inicio (sem furar a fila)."""
         best, best_score = None, 1.0
         for ch in chs:
-            if self.dids_suspended and ch.did is not None:
+            if (self.dids_suspended or self.dids_pending) and ch.did is not None:
                 continue
             p = self._effective_period(ch)
             last = self.state[ch.key].last_ms
@@ -341,6 +352,7 @@ class CrankCapture:
         return b
 
     def _probe(self):
+        self._last_probe_ms = self.session.elapsed_ms()
         kind, q = obd.probe_ecu(self.elm, self.timing.pid_timeout_ms, self.rx)
         if q.status == QueryStatus.TRANSPORT_ERROR:
             raise _TransportLost(q.error or "porta")
@@ -352,7 +364,7 @@ class CrankCapture:
             raise _TransportLost(q.error or "porta")
         return q.ok, (f"ATRV {fmt(v)} V" if v is not None else f"ATRV {q.status}")
 
-    def _watch_ecu(self, status):
+    def _watch_ecu(self, status, sent_in=None, crossed=False):
         """Estados separados: prova de ECU respondendo (RPM valida ou NRC da origem certa); neutro (resposta
         invalida, sem prompt, erro do adaptador); sem resposta (NO DATA, erro de barramento). Silencio so com
         0100 sem resposta E adaptador vivo (ATRV)."""
@@ -368,6 +380,7 @@ class CrankCapture:
                 self.rpm_unavailable_logged = False
             return
         if status in (QueryStatus.PARSE_ERROR, QueryStatus.UNEXPECTED_RESPONSE):
+            self.no_answer = 0   # estado desconhecido: nao conta como ausencia (a contagem e de NO DATA seguidos)
             self.timeouts = 0
             self._check_protocol(now)
             if not self.rpm_unavailable_logged:
@@ -375,6 +388,7 @@ class CrankCapture:
                 self.session.event("RPM_UNAVAILABLE", f"resposta inválida ao 010C ({status}): não prova que a ECU está ativa nem parada")
             return
         if status in (QueryStatus.TIMEOUT, QueryStatus.ADAPTER_ERROR):
+            self.no_answer = 0
             self.timeouts += 1
             if self.timeouts == self.timing.silent_after:
                 self.session.event("ADAPTER_UNRESPONSIVE", f"{self.timeouts} pedidos sem resposta do próprio adaptador "
@@ -411,7 +425,62 @@ class CrankCapture:
                                    "Pode ser chave desligada: o programa não lê o estado da chave.")
         a = self.session.attempt_id
         if self.silent and a is not None and a not in self.lost_confirmed:
-            self._lost_during_attempt(a, status)
+            # so atribui a perda a tentativa se o 010C sem resposta foi enviado E respondido dentro dela
+            if crossed or sent_in != a:
+                if now - self._last_probe_ms >= self.timing.silent_probe_ms:
+                    self._recheck_silence(now)
+            else:
+                self._lost_during_attempt(a, status)
+        elif self.silent and now - self._last_probe_ms >= self.timing.silent_probe_ms:
+            self._recheck_silence(now)
+
+    def _recheck_silence(self, now):
+        """Silencio ja declarado: reconfirma com 0100 periodicamente. A central pode voltar a responder ao 0100 antes
+        do 010C: encerra o silencio como "ECU ativa, RPM indisponivel" (nao motor funcionando); o evento historico
+        da tentativa continua registrado."""
+        kind, p = self._probe()
+        if kind in (obd.ALIVE, obd.NEGATIVE):
+            if kind == obd.ALIVE:
+                change = self.elm.update_signature(p)
+                if change:
+                    self.session.event("ECU_IDENTIFIED", f"identificação da ECU {change}")
+            self._end_silence(now, f"respondeu ao 0100 ({p.status}) com o 010C ainda sem resposta")
+            self.rpm_unavailable_logged = True
+            self.session.event("RPM_UNAVAILABLE", "ECU respondeu ao 0100 depois do silêncio, 010C ainda sem resposta: "
+                                                  "ECU ativa, RPM indisponível (não é motor funcionando)")
+        elif kind == obd.INVALID:
+            self._check_protocol(now)
+
+    def _confirm_identity(self, now):
+        """Gravacao iniciada antes de a central se identificar: com a RPM respondendo e fora de tentativa, confirma a
+        identidade pelo 0100. Igual a da preparacao: libera os DIDs. Outra: DIDs continuam fora e, se houver perfil
+        preparado para ela, fecha para a proxima sessao usa-lo."""
+        self._last_identity_check = now
+        kind, p = self._probe()
+        if kind != obd.ALIVE:
+            return
+        self.elm.update_signature(p)
+        sig = self.elm.ecu_signature
+        if not sig:
+            return
+        self.identity_pending = False
+        if self.caps.ecu and sig == self.caps.ecu:
+            self.session.put_meta({"ecu": sig, "identificacao_ecu": "confirmada durante a gravação"})
+            self.session.event("ECU_CONFIRMED", f"identificação {sig} igual à da preparação" +
+                               (": DIDs da preparação liberados" if self.dids_pending else ""))
+            self.dids_pending = False
+            return
+        self.session.put_meta({"ecu": sig})
+        try:
+            better = bool(self.better_profile and self.better_profile(self.elm))
+        except Exception:
+            better = False
+        tail = (": há perfil preparado para esta central, a gravação continua num novo segmento com ele" if better
+                else ": DIDs da preparação continuam fora desta gravação" if self.dids_pending else "")
+        self.session.event("ECU_IDENTIFIED", f"identificação {sig}" +
+                           (f" diferente da preparação ({self.caps.ecu})" if self.caps.ecu else "") + tail)
+        if better:
+            self.restart_for_profile = True
 
     def _check_protocol(self, now):
         """Com o protocolo desconhecido (adaptador iniciado com a ignicao desligada), resposta ilegivel pode ser a
@@ -430,6 +499,8 @@ class CrankCapture:
             self.session.event("PROTOCOL_DETECTED", f"protocolo {change} (ATDPN) depois de a central acordar; "
                                "leituras anteriores no formato antigo")
             self.session.put_meta({"protocol": self.elm.protocol})
+            if self.better_profile is not None:
+                self.identity_pending = True
 
     def _end_silence(self, now, why):
         self.silent = False
@@ -450,6 +521,10 @@ class CrankCapture:
         self.session.event("ECU_PROBE", f"0100 {p.status} [{p.raw}]; {atrv}; protocolo {self.elm.protocol}; {header}")
         if kind in (obd.ALIVE, obd.NEGATIVE):
             self._end_silence(self.session.elapsed_ms(), "respondeu ao 0100 de confirmação")
+        elif kind == obd.NO_ANSWER and alive and self.session.attempt_id != a:
+            # a marcacao mudou durante a confirmacao: nao da para dizer em qual janela a perda aconteceu
+            self.session.event("ECU_LOSS_AT_BOUNDARY", f"010C e 0100 sem resposta, mas a tentativa {a} mudou durante a "
+                                                       "confirmação: perda não atribuída à tentativa")
         elif kind == obd.NO_ANSWER and alive:
             self.lost_confirmed.add(a)
             s = self.silences[-1]
@@ -524,7 +599,10 @@ class CrankCapture:
             self.stable_since = (self.stable_since if self.stable_since is not None else now) \
                 if r.status == QueryStatus.OK and v is not None and v >= 500 else None
             line.append(f"rpm {fmt(v) if v is not None else r.status}")
-            self._watch_ecu(r.status)
+            self._watch_ecu(r.status, a, b)
+            if (self.identity_pending and not self.silent and r.status == QueryStatus.OK and self.session.attempt_id is None
+                    and (self._last_identity_check is None or now - self._last_identity_check >= 2000)):
+                self._confirm_identity(now)
             cur = self.session.attempt_id
             if self.last_attempt_seen is not None and cur != self.last_attempt_seen:
                 self._queue_dtc(f"apos_{self.last_attempt_seen}")
@@ -631,6 +709,10 @@ class CrankCapture:
                 since = self.silences[-1].start_ms if self.silent and self.silences else None
                 if limit is not None and since is not None and self.session.elapsed_ms() - since > limit:
                     end_reason = f"ECU sem resposta por mais de {limit // 60000} min (provavelmente carro desligado)"
+                    break
+                if self.restart_for_profile and self.session.attempt_id is None and not self.silent:
+                    end_reason = "central identificada: a gravação continua num novo segmento com o perfil preparado dela"
+                    segmented = True
                     break
                 seg = self.timing.max_segment_ms
                 if seg is not None and self.session.elapsed_ms() > seg and self.session.attempt_id is None and not self.silent:
@@ -756,7 +838,7 @@ def _attempt(a, r):
     dur = max(end - a.start_ms, 1)
     out.append(f"Tentativa {aid} ({_outcome_text(a.outcome)}, {fmt(dur / 1000.0)} s):")
     if any(aid in s.attempts for s in r.silences):
-        out.append("  ATENÇÃO: a ECU parou de responder (010C e 0100, confirmado) durante esta tentativa, com o adaptador ativo e a chave ligada. "
+        out.append("  ATENÇÃO: a ECU parou de responder (010C e 0100, confirmado) durante esta tentativa, com o adaptador ativo (o programa não lê o estado da chave). "
                    "Verificar alimentação da ECU, relé principal, fusíveis, massas e a rede de diagnóstico; o resultado da "
                    "confirmação com 0100 e do cabeçalho está em eventos.csv (ECU_PROBE). Não conclui defeito da ECU sozinho.")
     vs = [p for p in r.volts if p.attempt == aid]

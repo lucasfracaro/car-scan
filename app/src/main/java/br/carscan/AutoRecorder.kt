@@ -64,7 +64,7 @@ class AutoRecorder(
 
     /** Marcacao feita sem gravacao em andamento; a aberta inicia a proxima sessao ja com a tentativa aberta. */
     private class PreMark(val key: String, val nanos: Long, val wallMs: Long, var endNanos: Long? = null, var endWallMs: Long? = null,
-                          var session: Session? = null, var attempt: String? = null)
+                          var session: Session? = null, var attempt: String? = null, var outcome: String? = null)
     private val preMarks = mutableListOf<PreMark>()
     private var chain: String? = null
     private var segment = 0
@@ -111,14 +111,16 @@ class AutoRecorder(
     }
 
     /** Diario global das marcacoes feitas fora de gravacao (marcas.csv na pasta das sessoes). */
-    private fun journal(event: String, key: String, details: String) {
+    private fun journal(event: String, key: String, details: String): Boolean =
         runCatching {
             store.root.mkdirs()
             val f = File(store.root, "marcas.csv")
             if (!f.exists()) f.writeText(Csv.line(listOf("hora", "evento", "marca", "detalhes")) + "\n")
             f.appendText(Csv.line(listOf(Csv.iso(System.currentTimeMillis()), event, key, details)) + "\n")
-        }
-    }
+        }.isSuccess
+
+    /** Prefixo em sessao.properties da marcacao feita antes da gravacao (marca_antes_1, _2...). */
+    private fun metaKey(s: Session, m: PreMark) = "marca_antes_" + (preMarks.filter { it.session === s && it.attempt == null }.indexOf(m) + 1)
 
     /** Resultado de uma tentativa (pela notificacao), mesmo depois do fim da gravacao. */
     /**
@@ -128,11 +130,17 @@ class AutoRecorder(
     @Synchronized
     fun setOutcome(key: String, outcome: String): Boolean {
         preMarks.firstOrNull { it.key == key }?.let { m ->
-            journal("MARK_RESULT", key, outcome)
-            val s = m.session ?: return true
+            val journaled = journal("MARK_RESULT", key, outcome)
+            val s = m.session
+            if (s == null) {
+                // a gravacao ainda nao abriu: o resultado vai junto com a marcacao para a sessao quando ela abrir
+                m.outcome = outcome
+                return journaled
+            }
             m.attempt?.let { return s.setOutcome(it, outcome) }
-            s.note("MARK_RESULT", "resultado da partida marcada antes da gravação (${m.key}): $outcome")
-            return true
+            m.outcome = outcome
+            return s.note("MARK_RESULT", "resultado da partida marcada antes da gravação (${m.key}): $outcome",
+                mapOf("${metaKey(s, m)}_resultado" to outcome))
         }
         val sid = key.substringBeforeLast('/', "")
         val attempt = key.substringAfterLast('/')
@@ -276,15 +284,20 @@ class AutoRecorder(
         identity.forEach { s.event("ECU_IDENTIFIED", it) }
         identity.clear()
         writePreRoll(s)
-        attachMarks(s, now)
+        // marcas e publicacao da sessao sob o mesmo bloqueio de mark(): um toque nesse instante ja vai para a sessao
         synchronized(this) {
+            attachMarks(s, now)
             recent[s.id] = s
             while (recent.size > 20) recent.remove(recent.keys.first())
+            current = s
         }
-        current = s
         var capture: CrankCapture? = null
         val report = try {
-            CrankCapture(elm, s, caps, timing(cfg), reconnect = connect, sleep = sleep, full = full != null, dtcSnapshots = true)
+            CrankCapture(elm, s, caps, timing(cfg), reconnect = connect, sleep = sleep, full = full != null, dtcSnapshots = true,
+                betterProfile = { e ->
+                    val c = cache.get(e.protocol, DiscoveryCache.SLOT_FULL, e.ecuSignature) ?: cache.get(e.protocol, DiscoveryCache.SLOT_CRANK, e.ecuSignature)
+                    c != null && c.ecu.isNotEmpty() && c.ecu == e.ecuSignature && c.ecu != caps.ecu
+                })
                 .also { capture = it }.run(isEnabled, onCycle)
         } finally {
             current = null
@@ -312,6 +325,7 @@ class AutoRecorder(
             if (end == null) {
                 val id = s.toggleAttempt() ?: continue
                 m.attempt = id
+                s.putMeta(mapOf("inicio_real_$id" to Csv.iso(m.wallMs)))
                 s.event("ATTEMPT_MARKED_EARLY", "tentativa marcada às ${Csv.iso(m.wallMs)}, $ago s antes do início da gravação " +
                     "(${m.key}); o começo do giro pode não ter amostras")
             } else {
@@ -319,6 +333,10 @@ class AutoRecorder(
                     "(${(end - m.nanos) / 1_000_000 / 1000.0} s, ${m.key}), antes de a gravação abrir: sem leituras da ECU nessa janela; " +
                     "não é RPM zero")
                 s.protect("partida marcada antes da gravação (${m.key})")
+                val k = metaKey(s, m)
+                s.putMeta(mapOf("${k}_inicio" to Csv.iso(m.wallMs), "${k}_fim" to Csv.iso(m.endWallMs ?: m.wallMs), "${k}_marca" to m.key) +
+                    (m.outcome?.let { mapOf("${k}_resultado" to it) } ?: emptyMap()))
+                m.outcome?.let { s.event("MARK_RESULT", "resultado informado antes de a gravação abrir (${m.key}): $it") }
             }
         }
     }

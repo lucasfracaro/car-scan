@@ -328,14 +328,35 @@ class Session:
                     pass
             return True
 
-    def note(self, type_, details):
-        """Evento que pode chegar depois do fechamento (ex.: resultado de uma marcacao feita antes da gravacao)."""
+    def note(self, type_, details, meta=None):
+        """Evento (e metadados) que pode chegar depois do fechamento (ex.: resultado de uma marcacao feita antes da
+        gravacao). Depois do fechamento, invalida a copia ja exportada. Devolve True se gravou."""
+        meta = meta or {}
         with self._lock:
             if not self.closed:
                 self.event(type_, details)
-                return
-            with open(os.path.join(self.dir, "eventos.csv"), "a", encoding="utf-8", newline="") as f:
-                f.write(csv_line([iso(self.clock.wall_ms()), self.elapsed_ms(), type_, "", details]) + "\n")
+                if meta:
+                    self.put_meta(meta)
+                return True
+            try:
+                with open(os.path.join(self.dir, "eventos.csv"), "a", encoding="utf-8", newline="") as f:
+                    f.write(csv_line([iso(self.clock.wall_ms()), self.elapsed_ms(), type_, "", details]) + "\n")
+                ok = True
+            except OSError:
+                ok = False
+            try:
+                self.props.update(read_props(os.path.join(self.dir, "sessao.properties")))
+            except Exception:
+                pass
+            self.props.update(meta)
+            exported = self.props.pop("exported", None)
+            if exported is not None:
+                self.props["exportada_antes_do_resultado"] = exported
+            try:
+                self._save_props()
+            except OSError:
+                return False
+            return ok
 
     def _protection(self):
         """Motivo para a limpeza nao apagar: tentativa que nao pegou, inconclusiva ou SEM RESULTADO informado (a pane
