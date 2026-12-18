@@ -15,6 +15,9 @@ import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.PowerManager
+import android.provider.Settings
+import android.net.Uri
 import android.provider.MediaStore
 import android.view.WindowInsets
 import android.view.WindowManager
@@ -45,6 +48,9 @@ class MainActivity : Activity() {
     /** Sessoes ainda nao exportadas para Downloads (recuperadas ou com falha ao exportar). */
     private val pending = linkedSetOf<File>()
 
+    private val prefs by lazy { Prefs(this) }
+    private lateinit var autoButton: Button
+
     private lateinit var status: TextView
     private lateinit var out: TextView
     private lateinit var scroll: ScrollView
@@ -72,12 +78,14 @@ class MainActivity : Activity() {
         root.addView(status)
 
         // botoes em grade (4 por linha), todos visiveis sem rolar
+        val made = mutableMapOf<String, Button>()
         fun row(vararg buttons: Pair<String, () -> Unit>): LinearLayout {
             val l = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             for ((label, action) in buttons) {
                 l.addView(Button(this).apply {
                     text = label; textSize = 12f; isAllCaps = false; setPadding(4, 0, 4, 0)
                     setOnClickListener { action() }
+                    made[label] = this
                 }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
             }
             return l
@@ -88,7 +96,11 @@ class MainActivity : Activity() {
             "Módulos" to { job(::modules) }))
         root.addView(row("PARAR" to ::stopJob, "Marcar giro" to ::markAttempt, "Salvar CSV" to ::saveCsv,
             "Apagar falhas" to ::confirmClear))
-        root.addView(row("Preparar partida (com o carro funcionando)" to { job(::prepare) }))
+        root.addView(row("Preparar partida" to { job(::prepare) }, "Varredura completa" to { job(::fullScan) },
+            "Testar adaptador" to { job(::checkAdapter) }))
+        root.addView(row("Automático" to ::toggleAuto, "Guardar dados" to ::pickRetention))
+        autoButton = made.getValue("Automático")
+        refreshAuto()
 
         out = TextView(this).apply { typeface = Typeface.MONOSPACE; textSize = 13f; setTextIsSelectable(true) }
         scroll = ScrollView(this).apply { addView(out) }
@@ -103,7 +115,8 @@ class MainActivity : Activity() {
     /** Gravacoes que ficaram abertas (app fechado no meio) sao marcadas como incompletas e mantidas. */
     private fun recoverSessions() = worker.execute {
         try {
-            store.recoverIncomplete()
+            // com o automatico ligado, a sessao dele pode estar gravando: nao mexe nas sessoes abertas
+            if (!AutoService.running) store.recoverIncomplete()
             for (s in store.unexportedIncomplete()) {
                 synchronized(pending) { pending.add(s.dir) }
                 print("Gravação interrompida recuperada: ${s.id}. Os dados até a interrupção foram mantidos; toque em Salvar CSV para exportar.")
@@ -114,6 +127,8 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        AutoService.statusListener = null
+        if (isChangingConfigurations) { super.onDestroy(); return }
         gate.stop()
         current?.close("app fechado", complete = false)
         try { socket?.close() } catch (_: Exception) {}
@@ -123,11 +138,18 @@ class MainActivity : Activity() {
 
     // ---------------------------------------------------------------- UI helpers
     private fun ui(f: () -> Unit) = runOnUiThread(f)
-    private fun print(s: String) = ui { out.append(s + "\n"); scroll.post { scroll.fullScroll(ScrollView.FOCUS_DOWN) } }
+    /** Mostra no maximo as ultimas [MAX_CHARS] letras: a tela nao cresce sem limite (os dados ficam no disco). */
+    private fun print(s: String) = ui {
+        out.append(s + "\n")
+        val t = out.text
+        if (t.length > MAX_CHARS) out.text = t.subSequence(t.length - MAX_CHARS / 2, t.length)
+        scroll.post { scroll.fullScroll(ScrollView.FOCUS_DOWN) }
+    }
     private fun show(s: String) = ui { out.text = s }
     private fun setStatus(s: String) = ui { status.text = s }
 
     private fun job(f: (Elm327) -> Unit) {
+        if (AutoService.running) { print("A gravação automática está usando o adaptador. Desligue o Automático para usar os botões."); return }
         val e = elm
         if (e == null) { print("Conecte ao ELM327 primeiro."); return }
         if (!gate.tryStart()) { busy(); return }
@@ -163,6 +185,7 @@ class MainActivity : Activity() {
     // ---------------------------------------------------------------- Bluetooth
     @SuppressLint("MissingPermission")
     private fun pickDevice() {
+        if (AutoService.running) { print("Desligue o Automático antes de conectar manualmente."); return }
         if (Build.VERSION.SDK_INT >= 31 && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.BLUETOOTH_CONNECT), 1)
             return
@@ -192,6 +215,9 @@ class MainActivity : Activity() {
                 elm = e
                 adapterVersion = ver
                 device = dev
+                prefs.deviceMac = dev.address
+                if (e.initIssues.isNotEmpty()) print("Aviso: o adaptador não confirmou: ${e.initIssues.joinToString("; ")}")
+                if (e.isCan && !e.isCan11) print("Aviso: protocolo ${e.protocol} (CAN 29 bits ou outro): os sinais Renault 7E0/7E8 não funcionam neste protocolo.")
                 val ecuOk = e.parse(first).isNotEmpty()
                 setStatus("Adaptador: $ver | ${e.protocolName()} | ECU ${if (ecuOk) "respondeu" else "sem resposta"}")
                 print("Adaptador: $ver")
@@ -338,7 +364,8 @@ class MainActivity : Activity() {
     private fun prepare(e: Elm327) {
         show("Preparando o modo Partida (somente leitura)...\nIdeal: motor funcionando ou chave ligada.\n")
         val c = Discovery.run(e, readVin = true)
-        caps.save(c)
+        if (!caps.save(c)) print("Atenção: esta preparação achou menos sinais que a anterior (ou não terminou). " +
+            "A anterior foi mantida; esta ficou guardada à parte.")
         print("Protocolo ${c.protocol}. PIDs de partida suportados: " +
             Discovery.CRANK_PIDS.filter { it in c.pids || it == 0x0C }.joinToString(", ") { "01%02X".format(it) })
         print("Sinais Renault que responderam (${c.dids.size}):")
@@ -350,13 +377,87 @@ class MainActivity : Activity() {
         print("\nPronto. O modo Partida vai usar essa lista e já começar gravando.")
     }
 
+    /** Varredura completa: todos os sinais do catalogo, para a gravacao automatica. Pode levar ~1 min. */
+    private fun fullScan(e: Elm327) {
+        show("Varredura completa (somente leitura). Com o carro funcionando; pode levar até 1 minuto...\n")
+        val c = Discovery.run(e, timeoutMs = 400, budgetMs = 90_000, readVin = true, full = true)
+        val saved = caps.save(c, DiscoveryCache.SLOT_FULL)
+        print("PIDs padrão: ${c.pids.size}. Sinais Renault que responderam: ${c.dids.size} de ${RenaultDuster.BY_DID.size}.")
+        for (d in c.dids) RenaultDuster.BY_DID[d].orEmpty().forEach { print("  22$d  ${it.name}") }
+        if (!saved) print("Esta varredura achou menos sinais que a anterior; a anterior foi mantida.")
+        print("\nA gravação automática vai usar essa lista.")
+    }
+
+    private fun checkAdapter(e: Elm327) {
+        show("Testando o adaptador (só comandos de leitura)...\n")
+        AdapterCheck.run(e).lines().forEach(::print)
+    }
+
+    // ---------------------------------------------------------------- Automatico
+    private fun refreshAuto() = ui {
+        autoButton.text = if (prefs.autoEnabled) "Automático: LIGADO" else "Automático: desligado"
+        AutoService.statusListener = if (prefs.autoEnabled) { t -> setStatus("Automático: $t") } else null
+    }
+
+    private fun toggleAuto() {
+        if (prefs.autoEnabled) {
+            prefs.autoEnabled = false
+            AutoService.stop(this)
+            print("Gravação automática desligada.")
+            refreshAuto()
+            return
+        }
+        if (prefs.deviceMac == null) { print("Toque em Conectar e escolha o adaptador uma vez antes de ligar o automático."); return }
+        if (running) { print("Pare a tarefa atual antes."); return }
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
+        // libera o Bluetooth: o servico abre a propria conexao
+        try { socket?.close() } catch (_: Exception) {}
+        elm = null
+        setStatus("Desconectado")
+        prefs.autoEnabled = true
+        AutoService.start(this)
+        refreshAuto()
+        print("Gravação automática ligada. O app tenta achar o adaptador a cada minuto e grava sempre que a central responder. " +
+            "Guarda ${prefs.retentionDays} dias ou ${prefs.maxMb} MB. Toque em \"Marcar partida\" na notificação para marcar uma tentativa.")
+        val pm = getSystemService(POWER_SERVICE) as PowerManager
+        if (Build.VERSION.SDK_INT >= 23 && !pm.isIgnoringBatteryOptimizations(packageName)) {
+            AlertDialog.Builder(this).setTitle("Economia de bateria")
+                .setMessage("Para gravar com a tela desligada, o Android precisa deixar o Car Scan rodar em segundo plano. Permitir?")
+                .setPositiveButton("Permitir") { _, _ ->
+                    runCatching {
+                        @SuppressLint("BatteryLife")
+                        val i = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))
+                        startActivity(i)
+                    }
+                }.setNegativeButton("Agora não", null).show()
+        }
+    }
+
+    private fun pickRetention() {
+        val days = Prefs.DAYS
+        AlertDialog.Builder(this).setTitle("Guardar gravações por")
+            .setItems(days.map { "$it dias" }.toTypedArray()) { _, i ->
+                prefs.retentionDays = days[i]
+                val mbs = Prefs.MBS
+                AlertDialog.Builder(this).setTitle("Espaço máximo")
+                    .setItems(mbs.map { if (it >= 1000) "${it / 1000} GB" else "$it MB" }.toTypedArray()) { _, j ->
+                        prefs.maxMb = mbs[j]
+                        print("Guardando até ${prefs.retentionDays} dias e ${prefs.maxMb} MB. O excesso é apagado começando pelas mais antigas " +
+                            "(cópias já exportadas para Downloads não são apagadas).")
+                        Thread { runCatching { Retention.prune(store.root, prefs.retentionDays, prefs.maxMb * 1024L * 1024, keep = setOfNotNull(current?.dir)) } }.start()
+                    }.show()
+            }.show()
+    }
+
     private fun crank(e: Elm327) {
         show("Preparando modo partida...")
         val c = caps.get(e.protocol) ?: run {
-            print("Sem preparação salva para este protocolo: fazendo uma rápida agora. Depois use \"Preparar partida\" com o carro funcionando.")
-            Discovery.run(e, timeoutMs = 300, budgetMs = 4000).also { caps.save(it) }
+            print("Sem preparação salva: gravando só rotação e tensão, para não perder o início da partida. " +
+                "Use \"Preparar partida\" com o carro funcionando para incluir os outros sinais.")
+            Capabilities.minimal(e.protocol)
         }
-        if (e.isCan && c.dids.isNotEmpty() && !Obd.selectRenault(e)) print("Aviso: o adaptador não confirmou o cabeçalho 7E0.")
+        if (e.isCan11 && c.dids.isNotEmpty() && !Obd.selectRenault(e)) print("Aviso: o adaptador não confirmou o cabeçalho 7E0.")
         val s = store.start("partida", CrankProfile.columns(c), meta(e) + mapOf("capacidades" to c.savedAt))
         s.event("PROFILE", "Partida rápida; DIDs ${c.dids.joinToString(" ")}; sem resposta: " +
             c.failed.entries.joinToString(" ") { "${it.key}=${it.value}" })
@@ -369,7 +470,7 @@ class MainActivity : Activity() {
             "Deixe a tela ligada e o app aberto durante a gravação.\n" +
             (if (extraNames.isEmpty()) "" else "Sinais Renault: ${extraNames.joinToString(", ")}\n") + "\n")
         val report = try {
-            CrankCapture(e, s, c, reconnect = ::reconnect).run({ running }) { print(it) }
+            CrankCapture(e, s, c, reconnect = ::reconnect, dtcSnapshots = true).run({ running }) { print(it) }
         } finally {
             current = null
         }
@@ -379,7 +480,7 @@ class MainActivity : Activity() {
     }
 
     private fun renault(e: Elm327) {
-        if (!e.isCan) { show("Os comandos Renault só funcionam em rede CAN."); return }
+        if (!e.isCan11) { show("Os comandos Renault só funcionam em rede CAN 11 bits (protocolo ${e.protocol})."); return }
         show("Procurando sinais Renault na injeção (7E0)...\nFonte: OBDb/Renault-Duster, CC BY-SA 4.0\n")
         Obd.selectRenault(e)
         val ok = mutableListOf<String>()
@@ -463,15 +564,25 @@ class MainActivity : Activity() {
         return try {
             val files = Session.FILES.map { File(dir, it) }.filter { it.exists() }
             if (Build.VERSION.SDK_INT >= 29) {
-                for (f in files) {
-                    val cv = ContentValues().apply {
-                        put(MediaStore.MediaColumns.DISPLAY_NAME, f.name)
-                        put(MediaStore.MediaColumns.MIME_TYPE, if (f.name.endsWith(".csv")) "text/csv" else "text/plain")
-                        put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/CarScan/" + dir.name)
+                // cada arquivo fica pendente (invisivel) ate ser escrito por inteiro; se algum falhar, todos saem
+                val written = mutableListOf<Uri>()
+                try {
+                    for (f in files) {
+                        val cv = ContentValues().apply {
+                            put(MediaStore.MediaColumns.DISPLAY_NAME, f.name)
+                            put(MediaStore.MediaColumns.MIME_TYPE, if (f.name.endsWith(".csv")) "text/csv" else "text/plain")
+                            put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/CarScan/" + dir.name)
+                            put(MediaStore.MediaColumns.IS_PENDING, 1)
+                        }
+                        val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv)
+                            ?: throw IOException("sem acesso a Downloads")
+                        written.add(uri)
+                        contentResolver.openOutputStream(uri)!!.use { out -> f.inputStream().use { it.copyTo(out) } }
                     }
-                    val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv)
-                        ?: throw IOException("sem acesso a Downloads")
-                    contentResolver.openOutputStream(uri)!!.use { out -> f.inputStream().use { it.copyTo(out) } }
+                    for (u in written) contentResolver.update(u, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+                } catch (ex: Exception) {
+                    for (u in written) runCatching { contentResolver.delete(u, null, null) }
+                    throw ex
                 }
                 print("Gravação salva em Downloads/CarScan/${dir.name}/")
             } else {
@@ -489,9 +600,22 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Lista as gravacoes guardadas no app (as mais novas primeiro) para exportar. */
     private fun saveCsv() {
-        val dirs = synchronized(pending) { pending.toList() }.ifEmpty { listOfNotNull(lastSession) }
-        if (dirs.isEmpty()) { print("Nenhuma gravação ainda (use Ao vivo, Partida ou Renault)."); return }
+        val all = runCatching { store.list() }.getOrDefault(emptyList()).reversed().take(30)
+        if (all.isEmpty()) { print("Nenhuma gravação guardada (use Ao vivo, Partida, Renault ou o Automático)."); return }
+        val labels = all.map { s ->
+            val st = when (s.status) { Session.STATUS_COMPLETE -> ""; Session.STATUS_INCOMPLETE -> " (incompleta)"; else -> " (gravando)" }
+            "${s.id}$st${if (s.exported) " ✓" else ""}"
+        }.toTypedArray()
+        AlertDialog.Builder(this).setTitle("Exportar para Downloads")
+            .setItems(labels) { _, i -> exportAsync(listOf(all[i].dir)) }
+            .setPositiveButton("Todas não exportadas") { _, _ -> exportAsync(all.filter { !it.exported && it.status != Session.STATUS_RECORDING }.map { it.dir }) }
+            .setNegativeButton("Cancelar", null).show()
+    }
+
+    private fun exportAsync(dirs: List<File>) {
+        if (dirs.isEmpty()) { print("Nada para exportar."); return }
         Thread {
             for (d in dirs) {
                 if (!export(d)) {
@@ -504,5 +628,9 @@ class MainActivity : Activity() {
                 }
             }
         }.start()
+    }
+
+    companion object {
+        private const val MAX_CHARS = 60_000
     }
 }

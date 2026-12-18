@@ -109,7 +109,7 @@ class Session internal constructor(
             columns.flatMap { listOf(if (it.unit.isEmpty()) it.label else "${it.label} (${it.unit})", "${it.id}_status") }))
         wide.newLine()
         long.write(Csv.line(listOf("session_id", "tentativa", "hora", "ms", "ms_envio", "sinal", "pedido", "status",
-            "valor", "unidade", "latencia_ms", "erro", "resposta_bruta")))
+            "valor", "unidade", "latencia_ms", "qualidade", "erro", "resposta_bruta")))
         long.newLine()
         events.write(Csv.line(listOf("hora", "ms", "evento", "tentativa", "detalhes")))
         events.newLine()
@@ -124,16 +124,38 @@ class Session internal constructor(
 
     fun elapsedMs(): Long = (clock.monoNanos() - startMono) / 1_000_000
 
-    /** Uma leitura individual (tabela longa). */
+    /**
+     * Uma leitura individual (tabela longa). [attempt] = tentativa no momento do envio; se a marcacao mudou
+     * entre o envio e a resposta, passe [quality] = "FRONTEIRA_TENTATIVA" para a amostra nao entrar nas contas.
+     */
     @Synchronized
-    fun sample(signal: String, unit: String, status: QueryStatus, value: Any?, q: QueryResult?) {
+    fun sample(signal: String, unit: String, status: QueryStatus, value: Any?, q: QueryResult?,
+               attempt: String? = attemptId, quality: String = "OK") {
         if (closed) return
         val sentMs = q?.exchange?.let { ((it.startedNanos - startMono) / 1_000_000).toString() } ?: ""
-        long.write(Csv.line(listOf(id, attemptId ?: "", Csv.iso(clock.wallMs()), elapsedMs().toString(), sentMs, signal,
+        long.write(Csv.line(listOf(id, attempt ?: "", Csv.iso(clock.wallMs()), elapsedMs().toString(), sentMs, signal,
             q?.command ?: "", status.name, if (status == QueryStatus.OK) Csv.value(value) else "", unit,
-            q?.latencyMs?.toString() ?: "", q?.error ?: "", q?.raw ?: "")))
+            q?.latencyMs?.toString() ?: "", quality, q?.error ?: "", q?.raw ?: "")))
         long.newLine()
     }
+
+    /** Foto das falhas (falhas.csv), ex.: no inicio e no fim da gravacao. */
+    @Synchronized
+    fun dtc(label: String, reads: List<Obd.DtcRead>) {
+        if (closed) return
+        val f = File(dir, "falhas.csv")
+        val header = !f.exists()
+        val sb = StringBuilder()
+        if (header) sb.append(Csv.line(listOf("hora", "ms", "momento", "pedido", "modulo", "status", "codigos", "erro", "resposta_bruta"))).append("\n")
+        for (r in reads) sb.append(Csv.line(listOf(Csv.iso(clock.wallMs()), elapsedMs().toString(), label, r.mode, r.ecu,
+            r.status.name, r.codes.joinToString(" "), r.error ?: "", r.raw))).append("\n")
+        f.appendText(sb.toString())
+        event("DTC_SNAPSHOT", "$label: " + reads.filter { it.status == QueryStatus.OK }.joinToString("; ") {
+            "${it.mode}@${it.ecu} ${it.codes.joinToString(" ").ifEmpty { "nenhum" }}" }.ifEmpty { "sem resposta" })
+    }
+
+    /** Grava o resumo em texto ao lado dos CSVs. */
+    fun writeSummary(lines: List<String>) = File(dir, "resumo.txt").writeText(lines.joinToString("\n") + "\n")
 
     /** Uma linha da tabela larga. Coluna sem celula vira NOT_SAMPLED; nunca desalinha. */
     @Synchronized
@@ -232,7 +254,7 @@ class Session internal constructor(
         const val STATUS_RECORDING = "RECORDING"
         const val STATUS_COMPLETE = "COMPLETE"
         const val STATUS_INCOMPLETE = "INCOMPLETE"
-        val FILES = listOf("dados.csv", "amostras.csv", "eventos.csv", "sessao.properties")
+        val FILES = listOf("dados.csv", "amostras.csv", "eventos.csv", "falhas.csv", "resumo.txt", "sessao.properties")
     }
 }
 
@@ -282,7 +304,8 @@ class SessionStore(val root: File, private val clock: Clock = Clock.SYSTEM) {
      * Sessoes que ficaram em RECORDING (app fechado/morto durante a gravacao) sao marcadas como
      * INCOMPLETE, com um evento no fim do eventos.csv. Os dados ja gravados sao mantidos.
      */
-    fun recoverIncomplete(): List<SessionInfo> = list().filter { it.status == Session.STATUS_RECORDING }.map { s ->
+    fun recoverIncomplete(exclude: Set<File> = emptySet()): List<SessionInfo> =
+        list().filter { it.status == Session.STATUS_RECORDING && it.dir.absolutePath !in exclude.map { f -> f.absolutePath } }.map { s ->
         val reason = "app fechado durante a gravação (recuperada)"
         updateProps(s.dir) { p ->
             p["status"] = Session.STATUS_INCOMPLETE
