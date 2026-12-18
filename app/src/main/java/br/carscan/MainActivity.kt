@@ -116,7 +116,7 @@ class MainActivity : Activity() {
     private fun recoverSessions() = worker.execute {
         try {
             // com o automatico ligado, a sessao dele pode estar gravando: nao mexe nas sessoes abertas
-            if (!AutoService.running) store.recoverIncomplete()
+            if (!AutoService.running && AdapterOwner.owner != AutoService.OWNER) store.recoverIncomplete()
             for (s in store.unexportedIncomplete()) {
                 synchronized(pending) { pending.add(s.dir) }
                 print("Gravação interrompida recuperada: ${s.id}. Os dados até a interrupção foram mantidos; toque em Salvar CSV para exportar.")
@@ -132,6 +132,7 @@ class MainActivity : Activity() {
         gate.stop()
         current?.close("app fechado", complete = false)
         try { socket?.close() } catch (_: Exception) {}
+        AdapterOwner.release(OWNER)
         worker.shutdownNow()
         super.onDestroy()
     }
@@ -149,7 +150,7 @@ class MainActivity : Activity() {
     private fun setStatus(s: String) = ui { status.text = s }
 
     private fun job(f: (Elm327) -> Unit) {
-        if (AutoService.running) { print("A gravação automática está usando o adaptador. Desligue o Automático para usar os botões."); return }
+        if (AdapterOwner.owner == AutoService.OWNER) { print("A gravação automática está usando o adaptador. Desligue o Automático para usar os botões."); return }
         val e = elm
         if (e == null) { print("Conecte ao ELM327 primeiro."); return }
         if (!gate.tryStart()) { busy(); return }
@@ -185,7 +186,10 @@ class MainActivity : Activity() {
     // ---------------------------------------------------------------- Bluetooth
     @SuppressLint("MissingPermission")
     private fun pickDevice() {
-        if (AutoService.running) { print("Desligue o Automático antes de conectar manualmente."); return }
+        if (AdapterOwner.owner == AutoService.OWNER) {
+            print(if (prefs.autoEnabled) "Desligue o Automático antes de conectar manualmente." else "Aguarde: o automático está encerrando a conexão.")
+            return
+        }
         if (Build.VERSION.SDK_INT >= 31 && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.BLUETOOTH_CONNECT), 1)
             return
@@ -207,6 +211,7 @@ class MainActivity : Activity() {
 
     @SuppressLint("MissingPermission")
     private fun connect(dev: BluetoothDevice) {
+        if (!AdapterOwner.tryAcquire(OWNER)) { print("O adaptador está em uso pelo automático."); return }
         if (!gate.tryStart()) { busy(); return }
         setStatus("Conectando a ${dev.name}...")
         worker.execute {
@@ -224,6 +229,8 @@ class MainActivity : Activity() {
                 if (!ecuOk) print("Aviso: o adaptador conectou, mas a central não respondeu (${first.joinToString(" ")}). Chave ligada?")
                 else print("Carro respondeu. Pronto.")
             } catch (ex: Exception) {
+                try { socket?.close() } catch (_: Exception) {}
+                AdapterOwner.release(OWNER)
                 setStatus("Falha ao conectar")
                 print("Não conectou: ${ex.message}")
             } finally {
@@ -237,11 +244,11 @@ class MainActivity : Activity() {
     private fun open(dev: BluetoothDevice): Triple<Elm327, String, List<String>> {
         try { socket?.close() } catch (_: Exception) {}
         val s = try {
-            dev.createRfcommSocketToServiceRecord(spp).also { it.connect() }
+            dev.createRfcommSocketToServiceRecord(spp).also { socket = it; it.connect() }
         } catch (e: Exception) {
-            dev.createInsecureRfcommSocketToServiceRecord(spp).also { it.connect() }
+            runCatching { socket?.close() }
+            dev.createInsecureRfcommSocketToServiceRecord(spp).also { socket = it; it.connect() }
         }
-        socket = s
         val e = Elm327(s.inputStream, s.outputStream)
         val (ver, first) = e.init()
         return Triple(e, ver, first)
@@ -374,6 +381,9 @@ class MainActivity : Activity() {
             print("Não responderam (não serão lidos na Partida):")
             for ((k, v) in c.failed) print("  $k: $v")
         }
+        print("\nFalhas atuais (referência com o carro bom; nada é apagado):")
+        for (r in Obd.dtcSnapshot(e)) print("  ${r.mode}${if (r.ecu.isNotEmpty()) "@${r.ecu}" else ""}: " +
+            if (r.status == QueryStatus.OK) r.codes.joinToString(" ").ifEmpty { "nenhuma" } else r.status.name)
         print("\nPronto. O modo Partida vai usar essa lista e já começar gravando.")
     }
 
@@ -409,16 +419,19 @@ class MainActivity : Activity() {
         }
         if (prefs.deviceMac == null) { print("Toque em Conectar e escolha o adaptador uma vez antes de ligar o automático."); return }
         if (running) { print("Pare a tarefa atual antes."); return }
+        if (AdapterOwner.owner == AutoService.OWNER) { print("Aguarde: o automático anterior ainda está encerrando."); return }
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
         // libera o Bluetooth: o servico abre a propria conexao
         try { socket?.close() } catch (_: Exception) {}
         elm = null
+        AdapterOwner.release(OWNER)
         setStatus("Desconectado")
         prefs.autoEnabled = true
         AutoService.start(this)
         refreshAuto()
-        print("Gravação automática ligada. O app tenta achar o adaptador a cada minuto e grava sempre que a central responder. " +
+        print("Gravação automática ligada. O app procura o adaptador sozinho e, conectado, fica de vigia: grava quando a central responde, " +
+            "quando você marca uma partida na notificação (mesmo sem resposta da central) ou quando a tensão cai como na partida. " +
             "Guarda ${prefs.retentionDays} dias ou ${prefs.maxMb} MB. Toque em \"Marcar partida\" na notificação para marcar uma tentativa.")
         val pm = getSystemService(POWER_SERVICE) as PowerManager
         if (Build.VERSION.SDK_INT >= 23 && !pm.isIgnoringBatteryOptimizations(packageName)) {
@@ -445,14 +458,21 @@ class MainActivity : Activity() {
                         prefs.maxMb = mbs[j]
                         print("Guardando até ${prefs.retentionDays} dias e ${prefs.maxMb} MB. O excesso é apagado começando pelas mais antigas " +
                             "(cópias já exportadas para Downloads não são apagadas).")
-                        Thread { runCatching { Retention.prune(store.root, prefs.retentionDays, prefs.maxMb * 1024L * 1024, keep = setOfNotNull(current?.dir)) } }.start()
+                        print("Gravações com tentativa que não pegou, perda da central ou incompletas não são apagadas até serem exportadas.")
+                        Thread {
+                            runCatching { Retention.prune(store.root, prefs.retentionDays, prefs.maxMb * 1024L * 1024, keep = setOfNotNull(current?.dir)) }
+                                .getOrNull()?.let { r ->
+                                    if (r.deleted.isNotEmpty()) print("Apagadas: ${r.deleted.size} gravação(ões) antiga(s).")
+                                    if (r.overLimit) print("Atenção: as gravações protegidas sozinhas passam do limite. Exporte (Salvar CSV) para liberar.")
+                                }
+                        }.start()
                     }.show()
             }.show()
     }
 
     private fun crank(e: Elm327) {
         show("Preparando modo partida...")
-        val c = caps.get(e.protocol) ?: run {
+        val c = caps.get(e.protocol, ecu = e.ecuSignature) ?: run {
             print("Sem preparação salva: gravando só rotação e tensão, para não perder o início da partida. " +
                 "Use \"Preparar partida\" com o carro funcionando para incluir os outros sinais.")
             Capabilities.minimal(e.protocol)
@@ -602,14 +622,17 @@ class MainActivity : Activity() {
 
     /** Lista as gravacoes guardadas no app (as mais novas primeiro) para exportar. */
     private fun saveCsv() {
-        val all = runCatching { store.list() }.getOrDefault(emptyList()).reversed().take(30)
+        val all = runCatching { store.list() }.getOrDefault(emptyList()).reversed()
         if (all.isEmpty()) { print("Nenhuma gravação guardada (use Ao vivo, Partida, Renault ou o Automático)."); return }
         val labels = all.map { s ->
             val st = when (s.status) { Session.STATUS_COMPLETE -> ""; Session.STATUS_INCOMPLETE -> " (incompleta)"; else -> " (gravando)" }
             "${s.id}$st${if (s.exported) " ✓" else ""}"
         }.toTypedArray()
         AlertDialog.Builder(this).setTitle("Exportar para Downloads")
-            .setItems(labels) { _, i -> exportAsync(listOf(all[i].dir)) }
+            .setItems(labels) { _, i ->
+                if (all[i].status == Session.STATUS_RECORDING) print("Essa gravação ainda está em andamento; exporte quando terminar.")
+                else exportAsync(listOf(all[i].dir))
+            }
             .setPositiveButton("Todas não exportadas") { _, _ -> exportAsync(all.filter { !it.exported && it.status != Session.STATUS_RECORDING }.map { it.dir }) }
             .setNegativeButton("Cancelar", null).show()
     }
@@ -632,5 +655,6 @@ class MainActivity : Activity() {
 
     companion object {
         private const val MAX_CHARS = 60_000
+        private const val OWNER = "manual"
     }
 }

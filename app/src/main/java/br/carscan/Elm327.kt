@@ -87,8 +87,17 @@ class Elm327(
 
     private var needsResync = false
     private var failedResyncs = 0
+    /** Texto do ATI na inicializacao (ex.: "ELM327 v1.5"): marca inequivoca de fronteira na ressincronizacao. */
+    var idText: String? = null
+        private set
+    /** Assinatura da central (bytes da resposta ao 0100), para nao misturar capacidades de outra ECU. */
+    var ecuSignature: String = ""
+        private set
+    /** Bytes que chegaram depois de um prompt, no mesmo pacote: nunca pertencem ao comando seguinte. */
+    private val carry = StringBuilder()
 
     private fun drain(into: StringBuilder) {
+        if (carry.isNotEmpty()) { into.append(carry); carry.clear() }
         while (input.available() > 0) {
             val b = input.read()
             if (b < 0) throw IOException("conexão encerrada pelo adaptador")
@@ -96,16 +105,29 @@ class Elm327(
         }
     }
 
-    /** Le ate o prompt '>' ou ate o prazo. */
+    /**
+     * Le ate o primeiro prompt '>' ou ate o prazo. O que vier depois do prompt no mesmo pacote fica guardado
+     * como orfao (vai para o descarte do proximo comando), em vez de ser misturado com esta resposta.
+     */
     private fun readUntilPrompt(sb: StringBuilder, timeoutMs: Long): Boolean {
+        fun feed(s: String): Boolean {
+            val i = s.indexOf('>')
+            if (i < 0) { sb.append(s); return false }
+            sb.append(s, 0, i + 1)
+            carry.append(s.substring(i + 1))
+            return true
+        }
+        if (carry.isNotEmpty()) {
+            val c = carry.toString(); carry.clear()
+            if (feed(c)) return true
+        }
         val end = nanoTime() + timeoutMs * 1_000_000
         val buf = ByteArray(256)
         while (nanoTime() < end) {
             if (input.available() > 0) {
                 val n = input.read(buf)
                 if (n < 0) throw IOException("conexão encerrada pelo adaptador")
-                if (n > 0) sb.append(String(buf, 0, n, Charsets.US_ASCII))
-                if (sb.contains('>')) return true
+                if (n > 0 && feed(String(buf, 0, n, Charsets.US_ASCII))) return true
             } else {
                 Thread.sleep(2)
             }
@@ -113,26 +135,51 @@ class Elm327(
         return false
     }
 
+    private fun isIdText(s: String): Boolean {
+        val id = idText
+        return if (!id.isNullOrBlank()) s.contains(id) else ID_REGEX.containsMatchIn(s.uppercase())
+    }
+
     /**
      * Depois de um comando sem prompt, a resposta dele ainda pode chegar. Antes do proximo comando:
-     * espera o prompt pendente; se nao vier, envia ATI (so leitura) e espera o prompt dele. Tudo o que
-     * chegar nesse meio tempo e descartado como orfao, para nunca ser atribuido ao comando seguinte.
-     * Tres ressincronizacoes seguidas sem prompt = adaptador travado ou Bluetooth morto (IOException).
+     * 1. espera o prompt pendente (pode ja ter chegado no descarte);
+     * 2. envia ATI (so leitura) e so considera o canal limpo quando chega o texto de identificacao do adaptador
+     *    seguido de prompt. Um prompt sem esse texto (resposta atrasada, STOPPED) e do comando anterior;
+     * 3. espera um instante de silencio: se ainda chegar outro prompt, a fronteira nao e confiavel.
+     * Tudo o que chegar nesse meio tempo e descartado como orfao. Tres ressincronizacoes sem sucesso =
+     * adaptador travado ou Bluetooth morto (IOException): melhor reconectar do que arriscar misturar respostas.
      */
     private fun resync(orphan: StringBuilder) {
         if (!needsResync) return
-        var ok = readUntilPrompt(orphan, resyncMs)
-        if (!ok) {
+        if (!orphan.contains('>')) readUntilPrompt(orphan, resyncMs)
+        var ok = false
+        var tries = 0
+        while (!ok && tries < 2) {
+            tries++
             output.write("ATI\r".toByteArray(Charsets.US_ASCII)); output.flush()
-            ok = readUntilPrompt(orphan, resyncMs * 2)
+            val end = nanoTime() + resyncMs * 2 * 1_000_000
+            while (!ok) {
+                val left = (end - nanoTime()) / 1_000_000
+                if (left <= 0) break
+                val chunk = StringBuilder()
+                val got = readUntilPrompt(chunk, left)
+                orphan.append(chunk)
+                if (!got) break
+                if (isIdText(chunk.toString())) ok = true
+            }
+        }
+        if (ok) {
+            Thread.sleep(QUIET_MS)
+            val tail = StringBuilder()
+            drain(tail)
+            orphan.append(tail)
+            if (tail.contains('>')) ok = false  // chegou mais um prompt: fronteira incerta
         }
         if (ok) {
             needsResync = false
             failedResyncs = 0
-            Thread.sleep(5)
-            drain(orphan)
         } else if (++failedResyncs >= 3) {
-            throw IOException("adaptador não responde (sem prompt após $failedResyncs ressincronizações)")
+            throw IOException("adaptador não responde (sem fronteira segura após $failedResyncs ressincronizações)")
         }
     }
 
@@ -144,6 +191,8 @@ class Elm327(
     fun exchange(cmd: String, timeoutMs: Long = 5000): Exchange {
         val orphan = StringBuilder()
         drain(orphan)
+        // prompt solto sem comando pendente: algo chegou fora de ordem; so segue depois de ressincronizar
+        if (orphan.contains('>')) needsResync = true
         resync(orphan)
         if (needsResync) {
             // adaptador ainda sem prompt: nao envia nada que possa misturar respostas
@@ -204,11 +253,15 @@ class Elm327(
             if (r.none { it.uppercase().endsWith("OK") }) issues.add("$c: ${r.joinToString(" ").ifEmpty { "sem resposta" }}")
         }
         val version = send("ATI").joinToString(" ")
+        idText = version.trim().takeIf { it.length >= 4 && ID_REGEX.containsMatchIn(it.uppercase()) }
         val first = send("0100", 10000)
         val dpn = send("ATDPN").joinToString("").uppercase().trim()
         protocol = if (dpn.length == 2 && dpn[0] == 'A') dpn.substring(1) else dpn
         isCan = protocol in setOf("6", "7", "8", "9", "A", "B", "C")
-        ecuResponded = parse(first).values.any { it.isNotEmpty() && it[0] == 0x41 }
+        val firstOk = parse(first).entries.sortedBy { if (it.key == "7E8") "" else it.key }
+            .firstOrNull { it.value.size >= 6 && it.value[0] == 0x41 && it.value[1] == 0x00 }
+        ecuResponded = firstOk != null
+        ecuSignature = firstOk?.let { (k, v) -> k + ":" + v.take(6).joinToString("") { "%02X".format(it) } } ?: ""
         initIssues = issues
         return version to first
     }
@@ -238,70 +291,92 @@ class Elm327(
     fun parse(lines: List<String>): Map<String, List<Int>> = parseDetailed(lines).responses
 
     /**
-     * Como [parse], validando a integridade CAN/ISO-TP: quadro unico com menos bytes do que declarou,
-     * primeiro quadro sem os consecutivos, sequencia fora de ordem ou repetida. Modulo com problema fica
-     * fora de [Parsed.responses] e o motivo vai para [Parsed.issues].
+     * Como [parse], validando a integridade: quadro unico com menos bytes do que declarou, primeiro quadro sem os
+     * consecutivos, sequencia fora de ordem, quadro consecutivo depois de a mensagem terminar, quadro unico no meio
+     * de uma mensagem, mais de uma resposta do mesmo modulo, byte invalido e checksum errado (protocolos nao CAN).
+     * Modulo com problema fica fora de [Parsed.responses] e o motivo vai para [Parsed.issues].
      */
     fun parseDetailed(lines: List<String>): Parsed {
         val out = LinkedHashMap<String, List<Int>>()
         val issues = LinkedHashMap<String, String>()
         val frames = LinkedHashMap<String, MutableList<List<Int>>>()
+        fun hex(t: String): Int? = if (t.length == 2) t.toIntOrNull(16) else null
         for (line in lines) {
             val up = line.uppercase()
             if (ERRORS.any { up.startsWith(it) }) continue
             val toks = up.split(Regex("\\s+")).filter { it.isNotEmpty() }
             if (toks.isEmpty()) continue
-            try {
-                if (isCan) {
-                    if (toks[0].length == 3) {
-                        frames.getOrPut(toks[0]) { mutableListOf() }
-                            .add(toks.drop(1).map { it.toInt(16) })
-                    } else if (toks.size > 4) {
-                        frames.getOrPut(toks.take(4).joinToString("")) { mutableListOf() }
-                            .add(toks.drop(4).map { it.toInt(16) })
-                    }
-                } else {
-                    val b = toks.map { it.toInt(16) }
-                    if (b.size < 5) continue
-                    val ecu = "%02X".format(b[2])
-                    out[ecu] = (out[ecu] ?: emptyList()) + b.subList(3, b.size - 1)
+            if (isCan) {
+                val (ecu, data) = when {
+                    toks[0].length == 3 && toks[0].toIntOrNull(16) != null -> toks[0] to toks.drop(1)
+                    toks.size > 4 && toks.take(4).all { hex(it) != null } -> toks.take(4).joinToString("") to toks.drop(4)
+                    else -> continue
                 }
-            } catch (e: NumberFormatException) {
-                continue
+                val bytes = data.map { hex(it) }
+                if (bytes.any { it == null }) { issues.putIfAbsent(ecu, "byte inválido na resposta: $line"); continue }
+                frames.getOrPut(ecu) { mutableListOf() }.add(bytes.map { it!! })
+            } else {
+                val b = toks.map { hex(it) }
+                if (b.any { it == null } || b.size < 5) continue
+                val bytes = b.map { it!! }
+                val ecu = "%02X".format(bytes[2])
+                if ((bytes.dropLast(1).sum() and 0xFF) != bytes.last()) {
+                    issues.putIfAbsent(ecu, "checksum errado: $line"); continue
+                }
+                out[ecu] = (out[ecu] ?: emptyList()) + bytes.subList(3, bytes.size - 1)
             }
         }
-        // remontagem ISO-TP com validacao
+        // remontagem ISO-TP com validacao, por modulo
         for ((ecu, fl) in frames) {
+            if (ecu in issues) continue
+            val messages = mutableListOf<List<Int>>()
             var payload = mutableListOf<Int>()
-            var length: Int? = null
+            var length = 0
+            var inProgress = false
             var nextSeq = 1
             var issue: String? = null
             for (f in fl) {
+                if (issue != null) break
                 if (f.isEmpty()) continue
                 when (f[0] shr 4) {
                     0 -> {
                         val len = f[0] and 0x0F
-                        if (len == 0 || f.size - 1 < len) issue = "quadro truncado: declarou $len bytes, chegaram ${f.size - 1}"
-                        length = len; payload = f.drop(1).take(len).toMutableList()
+                        when {
+                            inProgress -> issue = "quadro único no meio de uma mensagem de vários quadros"
+                            len == 0 || len > 7 || f.size - 1 < len -> issue = "quadro truncado: declarou $len bytes, chegaram ${f.size - 1}"
+                            else -> messages.add(f.subList(1, 1 + len))
+                        }
                     }
-                    1 -> {
-                        if (f.size < 2) { issue = "primeiro quadro incompleto"; continue }
-                        length = ((f[0] and 0x0F) shl 8) or f[1]; payload = f.drop(2).toMutableList(); nextSeq = 1
+                    1 -> when {
+                        inProgress -> issue = "novo primeiro quadro antes de terminar a mensagem anterior"
+                        f.size < 2 -> issue = "primeiro quadro incompleto"
+                        else -> {
+                            length = ((f[0] and 0x0F) shl 8) or f[1]
+                            if (length < 8) issue = "primeiro quadro com tamanho inválido ($length)"
+                            payload = f.drop(2).toMutableList(); nextSeq = 1; inProgress = true
+                        }
                     }
                     2 -> {
                         val seq = f[0] and 0x0F
-                        if (length == null) issue = "quadro consecutivo sem primeiro quadro"
-                        else if (seq != nextSeq) issue = "sequência ISO-TP fora de ordem (esperado $nextSeq, veio $seq)"
-                        nextSeq = (seq + 1) and 0x0F
-                        payload.addAll(f.drop(1))
+                        when {
+                            !inProgress -> issue = "quadro consecutivo sem mensagem em andamento"
+                            seq != nextSeq -> issue = "sequência ISO-TP fora de ordem (esperado $nextSeq, veio $seq)"
+                            else -> {
+                                nextSeq = (seq + 1) and 0x0F
+                                payload.addAll(f.drop(1))
+                                if (payload.size >= length) { messages.add(payload.take(length)); inProgress = false }
+                            }
+                        }
                     }
                     else -> issue = "PCI desconhecido %02X".format(f[0])
                 }
             }
-            val len = length
-            if (issue == null && len != null && payload.size < len) issue = "resposta truncada: ${payload.size} de $len bytes"
+            if (issue == null && inProgress) issue = "resposta truncada: ${payload.size} de $length bytes"
+            // "resposta pendente" (7F xx 78) antes da resposta final e normal; outras repeticoes nao
+            val finals = messages.filterNot { it.size >= 3 && it[0] == 0x7F && it[2] == 0x78 }
+            if (issue == null && finals.size > 1) issue = "mais de uma resposta do mesmo módulo"
             if (issue != null) issues[ecu] = issue
-            else out[ecu] = if (len != null) payload.take(len) else payload
+            else (finals.lastOrNull() ?: messages.lastOrNull())?.let { out[ecu] = it }
         }
         return Parsed(out, issues)
     }
@@ -316,6 +391,8 @@ class Elm327(
             "UNABLE TO CONNECT", "CAN ERROR", "BUS ERROR", "BUS BUSY", "FB ERROR", "DATA ERROR", "<RX ERROR"
         )
         private val ADAPTER_ERRORS = listOf("STOPPED", "BUFFER FULL", "ERROR", "?")
+        private val ID_REGEX = Regex("ELM|STN|OBD|V\\d")
+        private const val QUIET_MS = 10L
 
         /** Status a partir das mensagens de texto do ELM327, ou null se nao houver nenhuma conhecida. */
         fun textStatus(lines: List<String>): QueryStatus? {

@@ -59,6 +59,9 @@ class FakeElm(var responder: (String) -> String?) {
         }
     }
 
+    /** Coloca bytes na entrada como se o adaptador tivesse mandado agora. */
+    fun inject(text: String) = push(text)
+
     private fun push(text: String) = synchronized(buffer) { text.toByteArray(Charsets.US_ASCII).forEach { buffer.addLast(it) } }
 
     fun elm(): Elm327 = Elm327(input, output, resyncMs = 30)

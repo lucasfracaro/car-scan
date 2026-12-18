@@ -60,14 +60,26 @@ com o código NRC, `BUS_ERROR`, `ADAPTER_ERROR`, `TRANSPORT_ERROR`, `PARSE_ERROR
 ### Gravação automática
 
 Escolha o adaptador uma vez em **Conectar** e toque em **Automático**. O app passa a rodar em segundo plano
-(com notificação fixa), tenta achar o ELM327 a cada minuto e, quando a central responde, grava sozinho com o
-perfil da **Varredura completa** (ou o da Preparar partida, ou só rotação e tensão se nenhum existir). A gravação
-continua por 30 minutos com a central em silêncio (parada curta: abastecimento, mercado) e fecha depois disso ou
-quando o adaptador sai do alcance. Cada gravação guarda também as falhas (modos 03/07/0A, sem apagar) no início e
-no fim (`falhas.csv`) e um `resumo.txt`. O limite de dias/espaço é aplicado depois de cada gravação.
+(com notificação fixa) e tenta achar o ELM327 (a cada 10 s nos primeiros 5 min sem adaptador, depois a cada
+minuto). Com o adaptador conectado, ele fica de **vigia**: lê 0100 e a tensão (ATRV) a cada 2 s e guarda os
+últimos 60 s. A gravação começa quando a central responde, quando a tensão cai 1 V ou mais (motor de partida),
+quando a tensão sobe para 13,3 V ou mais (alternador) ou quando você toca **Marcar partida** na notificação,
+mesmo com a central muda. Os 60 s anteriores entram no arquivo como `PRE_ROLL`.
+
+Durante a partida o app lê só rotação, tensão e os sinais da partida (perfil rápido). O perfil completo só volta
+com o motor estável (mais de 500 rpm por 5 s). "Central em silêncio" só é registrado depois de confirmar que o
+adaptador ainda responde e que a central não respondeu ao 0100; resposta ilegível ou adaptador travado não
+contam como silêncio. Ao fim de cada tentativa, a notificação pergunta se pegou (Pegou / Não pegou /
+Inconclusivo), e a resposta vale mesmo depois de a gravação fechar. As falhas (modos 03/07/0A, status da luz e
+código do freeze frame, sem apagar) são lidas no início, depois de cada tentativa e no fim, só com o motor
+respondendo.
+
+A gravação continua por 30 minutos com a central em silêncio e fecha depois disso, quando o adaptador sai do
+alcance ou a cada 2 h (o próximo arquivo continua a mesma **cadeia**, com o intervalo entre eles registrado).
+Gravações com tentativa que não pegou, inconclusiva ou interrompidas ficam **protegidas**: a limpeza por
+dias/espaço só as apaga depois de exportadas, e nunca apaga a gravação em andamento.
 
 Cuidados: o ELM327 fica ligado na tomada OBD e consome a bateria do carro; com o carro parado por dias, tire-o.
-Depois de uma parada longa (mais de 30 min), o app leva até ~5 s para perceber a chave ligada.
 
 ### Teste do adaptador
 
@@ -77,12 +89,36 @@ ATPPS, ATIGN, ATRD). Também reconhece chips STN (OBDLink). Nada é gravado no a
 
 ## Programa para computador
 
-`desktop/obd_scan.py` faz o mesmo pelo terminal (Windows, Linux ou Mac). Requer `pip install pyserial`.
+`desktop/obd_scan.py` tem a mesma lógica do app Android, pelo terminal (Windows, Linux ou Mac):
+mesmos status por leitura, mesma gravação em disco, mesma análise prudente da partida, preparação,
+teste do adaptador e gravação automática. Requer Python 3.8+ e `pip install pyserial`.
 
 ```
-python desktop/obd_scan.py --port COM5 partida
-python desktop/obd_scan.py --port /dev/rfcomm0 renault
+python desktop/obd_scan.py --port COM5 testar-adaptador   # clone? faz o que o programa precisa?
+python desktop/obd_scan.py --port COM5 preparar           # com o carro funcionando (uma vez)
+python desktop/obd_scan.py --port COM5 partida            # Enter ao girar a chave, Enter ao soltar
+python desktop/obd_scan.py --port COM5 varredura          # todos os sinais (para o modo automático)
+python desktop/obd_scan.py --port COM5 auto --dias 7 --mb 500
+python desktop/obd_scan.py sessoes                        # lista as gravações
 ```
+
+`--port` aceita `COM5` (Windows, Bluetooth pareado ou USB), `/dev/rfcomm0` (Linux), `/dev/tty.OBDII` (Mac) ou
+`socket://192.168.0.10:35000` (ELM327 Wi-Fi). Outros comandos: `info`, `dtc`, `freeze`, `live`, `renault`,
+`modules`, `raw` e `clear` (este só apaga falhas depois de você digitar APAGAR; nenhum outro comando usa o modo 04).
+
+- **Gravações**: uma pasta por sessão em `~/CarScan/sessoes` (mude com `--pasta`), com os mesmos arquivos do app
+  (`dados.csv`, `amostras.csv`, `eventos.csv`, `falhas.csv`, `resumo.txt`, `sessao.properties`). Ctrl+C para e
+  fecha os arquivos; se o programa for fechado à força, a sessão é marcada como incompleta na próxima execução,
+  com os dados preservados.
+- **Partida**: lê a rotação em todo ciclo e os outros sinais intercalados por prioridade. Enter marca o início e o
+  fim do giro e o programa pergunta se pegou (p/n/i). Se a porta cair, tenta reconectar 3 vezes (1, 3 e 10 s).
+- **Automático**: deixe o notebook ligado no carro com o programa aberto. Funciona como no app: vigia a tensão e
+  o 0100, começa a gravar pela central, pela queda/subida de tensão ou quando você aperta **Enter** (marca a
+  partida mesmo com a central muda), pergunta se pegou (p/n/i) ao fim de cada tentativa e apaga as gravações
+  mais velhas que `--dias` (3, 7, 15 ou 30) ou além de `--mb` (200, 500, 1000 ou 2000), exceto as protegidas
+  ainda não exportadas.
+
+Testes: `cd desktop && python -m unittest discover -s tests -t .` (não precisam de adaptador nem de pyserial).
 
 ## Créditos
 
