@@ -53,3 +53,39 @@ class AdapterCheckTest(unittest.TestCase):
         r = ac.run(make("1.5", rejects={"ATCRA7E8"})[1])
         self.assertFalse(r.app_compatible)
         self.assertIn("ATSH/ATCRA", "\n".join(r.lines()))
+
+
+class LowPowerTest(unittest.TestCase):
+    def test_accepted_adapter_is_reinitialized(self):
+        fake, e = make("1.4b")
+        r = ac.run(e, lp_wait_ms=1)
+        self.assertEqual(ac.LP_ACCEPTED, r.low_power)
+        after = fake.commands[fake.commands.index("ATLP") + 1:]
+        self.assertIn("ATZ", after)
+        self.assertIn("ATH1", after)
+        self.assertTrue(any("ATLP" in l and "não grava nada" in l for l in r.lines()))
+
+    def test_not_supported(self):
+        r = ac.run(make("1.5", rejects={"ATLP"})[1], lp_wait_ms=1)
+        self.assertEqual(ac.LP_NOT_SUPPORTED, r.low_power)
+        self.assertTrue(any("não reconhece" in l for l in r.lines()))
+
+    def test_without_wake_is_reported(self):
+        st = {"asleep": False}
+        fake, e = make("1.4b")
+        awake = fake.responder
+
+        def resp(c):
+            if c == "ATLP":
+                st["asleep"] = True
+                return "OK"
+            return None if st["asleep"] else awake(c)   # dormiu e nao acorda: silencio
+        fake.responder = resp
+        r = ac.run(e, lp_wait_ms=1)
+        self.assertEqual(ac.LP_NO_WAKE, r.low_power)
+
+    def test_never_writes_to_the_adapter(self):
+        fake, e = make("1.4b")
+        ac.run(e, lp_wait_ms=1)
+        self.assertFalse(any((c.startswith("ATPP") and c != "ATPPS") or c.startswith("AT@3") or c.startswith("ATSD")
+                             for c in fake.commands))

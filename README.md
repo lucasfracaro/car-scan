@@ -90,7 +90,9 @@ Cuidados: o ELM327 fica ligado na tomada OBD e consome a bateria do carro; com o
 
 Não existe como provar que um ELM327 é original. O teste aponta sinais claros de clone: versões que a Elm
 Electronics nunca lançou (1.4a, 1.5) e comandos de leitura que a versão informada deveria aceitar (AT@1, AT@2,
-ATPPS, ATIGN, ATRD). Também reconhece chips STN (OBDLink). Nada é gravado no adaptador.
+ATPPS, ATIGN, ATRD). Também reconhece chips STN (OBDLink). No fim, testa o modo de economia (ATLP): o
+adaptador dorme por uns 2 s (veja se a luz apaga) e é reiniciado; isso mostra se ele aceita dormir por comando.
+Nada é gravado no adaptador.
 
 ## Programa para computador
 
