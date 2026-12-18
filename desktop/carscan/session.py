@@ -157,6 +157,7 @@ class Session:
         self.attempt_id = None
         self._seq = 0
         self._windows = []
+        self._explicit_protection = None
         self.props = dict(meta or {})
         self.summary_provider = None   # refaz o resumo quando o resultado chega depois do fim
         self.props.update(schema_version="2", session_id=sid, kind=kind, started=iso(clock.wall_ms()),
@@ -296,24 +297,60 @@ class Session:
                     self._windows[i] = replace(self._windows[i], outcome=outcome)
                     break
             else:
-                return
+                return False
             line = csv_line([iso(self.clock.wall_ms()), self.elapsed_ms(), "ATTEMPT_RESULT", attempt,
                              outcome + (" (informado depois do fim da gravação)" if self.closed else "")]) + "\n"
             if not self.closed:
                 self._events.write(line)
                 self.flush()
-                return
+                return True
             with open(os.path.join(self.dir, "eventos.csv"), "a", encoding="utf-8", newline="") as f:
                 f.write(line)
+            # rele o arquivo: a exportacao (mark_exported) pode te-lo mudado depois do fechamento
+            try:
+                self.props.update(read_props(os.path.join(self.dir, "sessao.properties")))
+            except Exception:
+                pass
             self.props[f"resultado_{attempt}"] = outcome
-            if outcome != Outcome.STARTED:
-                self.props.setdefault("protegida", f"tentativa {attempt} {outcome}")
+            # a copia exportada nao tem este resultado: a limpeza volta a tratar a sessao como nao exportada
+            exported = self.props.pop("exported", None)
+            if exported is not None:
+                self.props["exportada_antes_do_resultado"] = exported
+            self.props.pop("protegida", None)
+            reason = self._protection()
+            if reason:
+                self.props["protegida"] = reason
             self._save_props()
             if self.summary_provider:
                 try:
                     self.write_summary(self.summary_provider())
                 except Exception:
                     pass
+            return True
+
+    def note(self, type_, details):
+        """Evento que pode chegar depois do fechamento (ex.: resultado de uma marcacao feita antes da gravacao)."""
+        with self._lock:
+            if not self.closed:
+                self.event(type_, details)
+                return
+            with open(os.path.join(self.dir, "eventos.csv"), "a", encoding="utf-8", newline="") as f:
+                f.write(csv_line([iso(self.clock.wall_ms()), self.elapsed_ms(), type_, "", details]) + "\n")
+
+    def _protection(self):
+        """Motivo para a limpeza nao apagar: tentativa que nao pegou, inconclusiva ou SEM RESULTADO informado (a pane
+        real pode acontecer sem ninguem responder), gravacao incompleta ou protecao explicita. None se todas pegaram."""
+        if self._explicit_protection:
+            return self._explicit_protection
+        for w in self._windows:
+            if w.outcome in (Outcome.NOT_STARTED, Outcome.INCONCLUSIVE):
+                return f"tentativa {w.id} {w.outcome}"
+        for w in self._windows:
+            if not w.outcome:
+                return f"tentativa {w.id} sem resultado informado"
+        if self.props.get("incompleta") == "true":
+            return "gravação incompleta"
+        return None
 
     def put_meta(self, m):
         with self._lock:
@@ -323,6 +360,8 @@ class Session:
     def protect(self, reason):
         """Evidencia importante: a limpeza automatica nao apaga (ver retention)."""
         with self._lock:
+            if not self._explicit_protection:
+                self._explicit_protection = reason
             self.props.setdefault("protegida", reason)
             if self.closed:
                 self._save_props()
@@ -352,12 +391,12 @@ class Session:
             for w in self._windows:
                 if w.outcome:
                     self.props[f"resultado_{w.id}"] = w.outcome
-            for w in self._windows:
-                if w.outcome in (Outcome.NOT_STARTED, Outcome.INCONCLUSIVE):
-                    self.props.setdefault("protegida", f"tentativa {w.id} {w.outcome}")
-                    break
             if not complete:
-                self.props.setdefault("protegida", "gravação incompleta")
+                self.props["incompleta"] = "true"
+            if "protegida" not in self.props:
+                why = self._protection()
+                if why:
+                    self.props["protegida"] = why
             self.closed = True
             for f in (self._wide, self._long, self._events):
                 try:

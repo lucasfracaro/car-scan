@@ -64,19 +64,22 @@ Escolha o adaptador uma vez em **Conectar** e toque em **Automático**. O app pa
 minuto). Com o adaptador conectado, ele fica de **vigia**: lê 0100 e a tensão (ATRV) a cada 2 s e guarda os
 últimos 60 s. A gravação começa quando a central responde, quando a tensão cai 1 V ou mais (motor de partida),
 quando a tensão sobe para 13,3 V ou mais (alternador) ou quando você toca **Marcar partida** na notificação,
-mesmo com a central muda. Os 60 s anteriores entram no arquivo como `PRE_ROLL`.
+mesmo com a central muda. Os 60 s anteriores entram no arquivo como `PRE_ROLL`. Se o segundo toque (ao soltar a
+chave) vier antes de a gravação abrir, a janela marcada fica registrada com o horário real, sem inventar leituras.
+Se o adaptador foi conectado com a chave desligada, o app relê o protocolo e a identificação da central quando ela
+acorda; sem identificação confirmada, o perfil da preparação é marcado como provisório.
 
 Durante a partida o app lê só rotação, tensão e os sinais da partida (perfil rápido). O perfil completo só volta
 com o motor estável (mais de 500 rpm por 5 s). "Central em silêncio" só é registrado depois de confirmar que o
 adaptador ainda responde e que a central não respondeu ao 0100; resposta ilegível ou adaptador travado não
 contam como silêncio. Ao fim de cada tentativa, a notificação pergunta se pegou (Pegou / Não pegou /
-Inconclusivo), e a resposta vale mesmo depois de a gravação fechar. As falhas (modos 03/07/0A, status da luz e
+Marcar partida), os botões ficam até a resposta, e ela vai para a gravação certa mesmo depois de fechar. As falhas (modos 03/07/0A, status da luz e
 código do freeze frame, sem apagar) são lidas no início, depois de cada tentativa e no fim, só com o motor
-respondendo.
+funcionando estável (para não ocupar o adaptador no começo de um giro).
 
 A gravação continua por 30 minutos com a central em silêncio e fecha depois disso, quando o adaptador sai do
 alcance ou a cada 2 h (o próximo arquivo continua a mesma **cadeia**, com o intervalo entre eles registrado).
-Gravações com tentativa que não pegou, inconclusiva ou interrompidas ficam **protegidas**: a limpeza por
+Gravações com tentativa que não pegou, inconclusiva, **sem resposta** ou interrompidas ficam **protegidas**: a limpeza por
 dias/espaço só as apaga depois de exportadas, e nunca apaga a gravação em andamento.
 
 Cuidados: o ELM327 fica ligado na tomada OBD e consome a bateria do carro; com o carro parado por dias, tire-o.

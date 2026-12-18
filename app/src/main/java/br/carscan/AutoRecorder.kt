@@ -59,21 +59,33 @@ class AutoRecorder(
     @Volatile var last: Session? = null
         private set
 
-    /** Marcacao feita sem gravacao em andamento (nanoTime), consumida pela proxima sessao. */
-    @Volatile private var armedAt: Long? = null
+    /** Sessoes recentes (a atual e as ultimas fechadas), para o resultado chegar a gravacao certa. */
+    private val recent = LinkedHashMap<String, Session>()
+
+    /** Marcacao feita sem gravacao em andamento; a aberta inicia a proxima sessao ja com a tentativa aberta. */
+    private class PreMark(val key: String, val nanos: Long, val wallMs: Long, var endNanos: Long? = null, var endWallMs: Long? = null,
+                          var session: Session? = null, var attempt: String? = null)
+    private val preMarks = mutableListOf<PreMark>()
     private var chain: String? = null
     private var segment = 0
     private var lastEndNanos: Long? = null
     private var lastSessionId: String? = null
     private var lostAdapterAt: Long? = null
+    /** Adaptador usado na ultima gravacao (a captura pode ter reconectado e trocado o objeto). */
+    @Volatile private var lastElm: Elm327? = null
 
     /** Uma amostra da vigia (antes de existir sessao). */
     private data class Watch(val nanos: Long, val wallMs: Long, val ecu: QueryResult, val atrv: QueryResult, val volts: Double?)
     private val ring = ArrayDeque<Watch>()
 
+    /**
+     * Resultado de um toque em "Marcar partida". [key] identifica a tentativa em todas as gravacoes
+     * ("<sessao>/T1", ou "marca-<hora>" para uma marcacao feita antes de a gravacao abrir) e e o que
+     * [setOutcome] recebe; [id] e o nome curto mostrado ao usuario.
+     */
     sealed class Mark {
-        data class Started(val id: String) : Mark()
-        data class Ended(val id: String) : Mark()
+        data class Started(val id: String, val key: String) : Mark()
+        data class Ended(val id: String, val key: String) : Mark()
         /** Sem gravacao: a marcacao abre a sessao na hora (ou na proxima conexao) ja com a tentativa aberta. */
         object Armed : Mark()
     }
@@ -83,22 +95,49 @@ class AutoRecorder(
     fun mark(): Mark {
         current?.let { s ->
             val id = s.toggleAttempt()
-            return if (id != null) Mark.Started(id) else Mark.Ended(s.lastAttempt?.id ?: "?")
+            return if (id != null) Mark.Started(id, "${s.id}/$id") else (s.lastAttempt?.id ?: "?").let { Mark.Ended(it, "${s.id}/$it") }
         }
-        armedAt = nanoTime()
-        runCatching {
-            store.root.mkdirs()
-            val f = File(store.root, "marcas.csv")
-            if (!f.exists()) f.writeText(Csv.line(listOf("hora", "evento", "detalhes")) + "\n")
-            f.appendText(Csv.line(listOf(Csv.iso(System.currentTimeMillis()), "MARK_WITHOUT_RECORDING",
-                "partida marcada sem gravação em andamento; abre a próxima sessão")) + "\n")
+        val wall = System.currentTimeMillis()
+        // segundo toque antes de a gravacao abrir: fecha a janela marcada (nao arma de novo)
+        preMarks.lastOrNull { it.endNanos == null && it.session == null }?.let { m ->
+            m.endNanos = nanoTime(); m.endWallMs = wall
+            journal("MARK_END", m.key, "fim da partida marcada sem gravação (${(m.endNanos!! - m.nanos) / 1_000_000 / 1000.0} s)")
+            return Mark.Ended("marcada às ${Csv.iso(m.wallMs).substringAfter('T').take(8)}", m.key)
         }
+        val m = PreMark("marca-${Csv.iso(wall)}", nanoTime(), wall)
+        preMarks.add(m)
+        journal("MARK_START", m.key, "partida marcada sem gravação em andamento; abre a próxima sessão")
         return Mark.Armed
     }
 
+    /** Diario global das marcacoes feitas fora de gravacao (marcas.csv na pasta das sessoes). */
+    private fun journal(event: String, key: String, details: String) {
+        runCatching {
+            store.root.mkdirs()
+            val f = File(store.root, "marcas.csv")
+            if (!f.exists()) f.writeText(Csv.line(listOf("hora", "evento", "marca", "detalhes")) + "\n")
+            f.appendText(Csv.line(listOf(Csv.iso(System.currentTimeMillis()), event, key, details)) + "\n")
+        }
+    }
+
     /** Resultado de uma tentativa (pela notificacao), mesmo depois do fim da gravacao. */
-    fun setOutcome(attempt: String, outcome: String) {
-        (current?.takeIf { s -> s.attemptWindows().any { it.id == attempt } } ?: last)?.setOutcome(attempt, outcome)
+    /**
+     * Resultado de uma tentativa pela chave de [Mark] (mesmo depois do fim da gravacao, e nunca em outra sessao
+     * com o mesmo "T1"). Devolve true se o resultado foi gravado.
+     */
+    @Synchronized
+    fun setOutcome(key: String, outcome: String): Boolean {
+        preMarks.firstOrNull { it.key == key }?.let { m ->
+            journal("MARK_RESULT", key, outcome)
+            val s = m.session ?: return true
+            m.attempt?.let { return s.setOutcome(it, outcome) }
+            s.note("MARK_RESULT", "resultado da partida marcada antes da gravação (${m.key}): $outcome")
+            return true
+        }
+        val sid = key.substringBeforeLast('/', "")
+        val attempt = key.substringAfterLast('/')
+        val s = recent[sid] ?: return false
+        return s.setOutcome(attempt, outcome)
     }
 
     private fun pause(ms: Long) {
@@ -135,8 +174,10 @@ class AutoRecorder(
                 val reason = watch(e, cfg) ?: break
                 status("Gravando ($reason)")
                 val report = runCatching { record(e, cfg, reason) }.onFailure { status("Erro na gravação: ${it.message}") }.getOrNull()
-                // incompleta = adaptador caiu: procura de novo; completa = volta a vigiar com o mesmo adaptador
+                // incompleta = adaptador caiu: procura de novo; completa = volta a vigiar com o adaptador em uso
+                // (o da reconexao, se a captura reconectou)
                 if (report == null || !report.complete) break
+                lastElm?.let { e = it }
             }
             lostAdapterAt = nanoTime()
         }
@@ -152,12 +193,19 @@ class AutoRecorder(
     private fun watch(elm: Elm327, cfg: AutoSettings): String? {
         status("Adaptador conectado; vigiando (central sem responder ainda)")
         while (isEnabled()) {
-            armedAt?.let { a ->
-                if ((nanoTime() - a) / 1_000_000 <= cfg.markValidMs) return "partida marcada pelo usuário"
-                armedAt = null
-            }
-            val q = elm.request("0100", 1000)
+            if (pendingMarks(cfg)) return "partida marcada pelo usuário"
+            var q = elm.request("0100", 1000)
             if (q.status == QueryStatus.TRANSPORT_ERROR) return null
+            // init com a ignicao desligada: o protocolo fica desconhecido ("A0") e a resposta da central, quando ela
+            // acorda, chega num formato que o app nao interpreta. Rele o ATDPN e repete o 0100.
+            if (!elm.protocolDetected && q.status != QueryStatus.NO_DATA && q.status != QueryStatus.TIMEOUT) {
+                elm.refreshProtocol()?.let { ch ->
+                    identity.add("protocolo $ch (ATDPN) quando a central acordou")
+                    q = elm.request("0100", 1000)
+                    if (q.status == QueryStatus.TRANSPORT_ERROR) return null
+                }
+            }
+            if (q.ok) elm.updateSignature(q)?.let { identity.add("identificação da ECU $it") }
             val (vq, v) = elm.adapterVoltage()
             if (vq.status == QueryStatus.TRANSPORT_ERROR) return null
             val rest = ring.mapNotNull { it.volts }.sorted().let { if (it.isEmpty()) null else it[it.size / 2] }
@@ -166,10 +214,28 @@ class AutoRecorder(
             if (q.ok && q.responses.values.any { d -> d.size >= 6 && d[0] == 0x41 && d[1] == 0x00 }) return "central respondeu"
             if (v != null && rest != null && v <= rest - cfg.crankDropV) return "queda de tensão no ATRV (${Obd.fmt(rest)} -> ${Obd.fmt(v)} V): possível partida"
             if (v != null && rest != null && rest < 13.0 && v >= 13.3) return "tensão de carga no ATRV (${Obd.fmt(v)} V): motor provavelmente funcionando"
-            pause(cfg.ecuPollMs)
+            // espera em fatias curtas: uma marcacao feita agora abre a gravacao sem esperar o proximo ciclo
+            var left = cfg.ecuPollMs
+            while (left > 0 && isEnabled() && !pendingMarks(cfg)) { val st = minOf(left, 100); sleep(st); left -= st }
         }
         return null
     }
+
+    /** Ha marcacao recente esperando gravacao? As vencidas (mais velhas que markValidMs) saem do diario. */
+    @Synchronized
+    private fun pendingMarks(cfg: AutoSettings): Boolean {
+        val now = nanoTime()
+        preMarks.removeAll { m ->
+            (m.session == null && (now - m.nanos) / 1_000_000 > cfg.markValidMs).also {
+                if (it) journal("MARK_EXPIRED", m.key, "nenhuma gravação começou em ${cfg.markValidMs / 60_000} min (adaptador fora de alcance?)")
+            }
+        }
+        while (preMarks.size > 20 && preMarks.first().session != null) preMarks.removeAt(0)
+        return preMarks.any { it.session == null }
+    }
+
+    /** Mudancas de protocolo/identificacao vistas na vigia, registradas na proxima sessao. */
+    private val identity = mutableListOf<String>()
 
     /** Uma gravacao: do motivo de inicio ate a central sumir por muito tempo, o segmento acabar ou o Bluetooth cair. */
     fun record(elm: Elm327, cfg: AutoSettings = settings(), reason: String = "central respondeu"): CrankReport {
@@ -189,6 +255,15 @@ class AutoRecorder(
         m["adapter"] = elm.idText ?: ""
         caps.vin?.let { m["vin"] = it }
         m["inicio_motivo"] = reason
+        // perfil da preparacao com a central ainda nao identificada nesta conexao: vale so como provisorio
+        val confirmed = caps.ecu.isNotEmpty() && caps.ecu == elm.ecuSignature
+        m["identificacao_ecu"] = when {
+            caps.savedAt.isEmpty() -> "sem preparação"
+            confirmed -> "confirmada"
+            elm.ecuSignature.isEmpty() -> "provisória: a central ainda não respondeu ao 0100 nesta conexão"
+            else -> "provisória: preparação sem identificação da central (refaça a varredura)"
+        }
+        if (!elm.protocolDetected) m["protocolo_status"] = "não detectado (adaptador iniciado com a central desligada)"
         val s = store.start("auto", CrankProfile.columns(caps, full != null), m)
         if (chain == null) chain = s.id
         s.putMeta(mapOf("cadeia" to chain!!, "segmento" to segment.toString()) +
@@ -197,25 +272,55 @@ class AutoRecorder(
         s.event("PROFILE", "Gravação automática ($reason), perfil $profile; DIDs ${caps.dids.joinToString(" ")}")
         if (gapMs != null) s.event("GAP", "${gapMs / 1000} s sem gravação desde ${lastSessionId}: o que aconteceu nesse intervalo " +
             "(sem Bluetooth, adaptador dormindo ou carro desligado) não foi registrado")
+        if (!confirmed && caps.savedAt.isNotEmpty()) s.event("ECU_UNCONFIRMED", "perfil ${m["identificacao_ecu"]}")
+        identity.forEach { s.event("ECU_IDENTIFIED", it) }
+        identity.clear()
         writePreRoll(s)
-        armedAt?.let { a ->
-            armedAt = null
-            s.toggleAttempt()
-            s.event("ATTEMPT_MARKED_EARLY", "marcada pela notificação ${(now - a) / 1_000_000 / 1000} s antes do início da gravação")
+        attachMarks(s, now)
+        synchronized(this) {
+            recent[s.id] = s
+            while (recent.size > 20) recent.remove(recent.keys.first())
         }
         current = s
+        var capture: CrankCapture? = null
         val report = try {
             CrankCapture(elm, s, caps, timing(cfg), reconnect = connect, sleep = sleep, full = full != null, dtcSnapshots = true)
-                .run(isEnabled, onCycle)
+                .also { capture = it }.run(isEnabled, onCycle)
         } finally {
             current = null
             last = s
+            lastElm = capture?.currentElm ?: elm
             lastEndNanos = nanoTime()
             lastSessionId = s.id
         }
         onReport(s, report)
         runCatching { prune() }
         return report
+    }
+
+    /**
+     * Leva as marcacoes feitas antes da gravacao para a sessao: a ainda aberta vira a tentativa (o horario real do
+     * toque fica no evento); a ja encerrada fica registrada com o horario real, sem inventar amostras da janela
+     * (a vigia anterior, se havia adaptador, esta em amostras.csv como PRE_ROLL).
+     */
+    @Synchronized
+    private fun attachMarks(s: Session, now: Long) {
+        for (m in preMarks.filter { it.session == null }) {
+            m.session = s
+            val ago = (now - m.nanos) / 1_000_000 / 1000.0
+            val end = m.endNanos
+            if (end == null) {
+                val id = s.toggleAttempt() ?: continue
+                m.attempt = id
+                s.event("ATTEMPT_MARKED_EARLY", "tentativa marcada às ${Csv.iso(m.wallMs)}, $ago s antes do início da gravação " +
+                    "(${m.key}); o começo do giro pode não ter amostras")
+            } else {
+                s.event("ATTEMPT_BEFORE_RECORDING", "partida marcada de ${Csv.iso(m.wallMs)} a ${Csv.iso(m.endWallMs ?: m.wallMs)} " +
+                    "(${(end - m.nanos) / 1_000_000 / 1000.0} s, ${m.key}), antes de a gravação abrir: sem leituras da ECU nessa janela; " +
+                    "não é RPM zero")
+                s.protect("partida marcada antes da gravação (${m.key})")
+            }
+        }
     }
 
     /** Escreve a vigia recente (antes da sessao existir) em amostras.csv, com ms negativos e qualidade PRE_ROLL. */

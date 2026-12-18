@@ -31,7 +31,7 @@ class V15Test(TmpCase):
         rec = self.auto(lambda: elm, lambda: st["on"], lambda s, r: st.update(on=False, s=s))
         self.assertEqual(ARMED, rec.mark()[0])
         with open(os.path.join(self.tmp, "sessions", "marcas.csv"), encoding="utf-8") as f:
-            self.assertIn("MARK_WITHOUT_RECORDING", f.read())
+            self.assertIn("MARK_START", f.read())
         rec.run_loop()
         s = st["s"]
         ev = evs(s.dir)

@@ -3,6 +3,7 @@ central sem responder. A sessao comeca quando a central responde, quando o usuar
 ECU) ou quando o ATRV mostra queda de tensao tipica do motor de partida; os ultimos segundos da vigia entram no
 inicio (pre-roll). Sessoes seguidas formam uma cadeia, com o intervalo sem gravacao explicitado. Somente leitura."""
 import os
+import threading
 import time
 from dataclasses import dataclass
 
@@ -32,6 +33,15 @@ class AutoSettings:
 STARTED, ENDED, ARMED = "STARTED", "ENDED", "ARMED"
 
 
+class _PreMark:
+    """Marcacao feita sem gravacao em andamento; a aberta inicia a proxima sessao ja com a tentativa aberta."""
+
+    def __init__(self, key, ns, wall_ms):
+        self.key, self.ns, self.wall_ms = key, ns, wall_ms
+        self.end_ns = self.end_wall_ms = None
+        self.session = self.attempt = None
+
+
 class AutoRecorder:
     def __init__(self, connect, store, cache, settings, is_enabled, sleep=None, status=lambda s: None,
                  meta=lambda: {}, timing=None, on_report=lambda s, r: None, on_cycle=lambda s: None, clock=time.monotonic_ns):
@@ -51,7 +61,11 @@ class AutoRecorder:
         self.clock = clock
         self.current = None
         self.last = None
-        self.armed_at = None
+        self.pre_marks = []
+        self.recent = {}     # sessoes recentes (atual e ultimas fechadas), para o resultado chegar a certa
+        self.identity = []   # mudancas de protocolo/identificacao vistas na vigia, para a proxima sessao
+        self.last_elm = None
+        self._lock = threading.RLock()
         self.chain = None
         self.segment = 0
         self.last_end = None
@@ -60,29 +74,94 @@ class AutoRecorder:
         self.ring = []   # (ns, wall_ms, q0100, qatrv, volts)
 
     def mark(self):
-        """Liga/desliga a tentativa; sem gravacao, arma uma (abre a proxima sessao) e registra em marcas.csv."""
-        s = self.current
-        if s is not None:
-            aid = s.toggle_attempt()
-            return (STARTED, aid) if aid else (ENDED, s.last_attempt.id if s.last_attempt else "?")
-        self.armed_at = self.clock()
+        """Liga/desliga a tentativa. Devolve (tipo, nome curto, chave); a chave identifica a tentativa em todas as
+        gravacoes ("<sessao>/T1", ou "marca-<hora>" antes de a gravacao abrir) e e o que set_outcome recebe. Sem
+        gravacao, o primeiro toque arma (abre a proxima sessao) e o segundo encerra a janela marcada."""
+        with self._lock:
+            s = self.current
+            if s is not None:
+                aid = s.toggle_attempt()
+                if aid:
+                    return STARTED, aid, f"{s.id}/{aid}"
+                last = s.last_attempt.id if s.last_attempt else "?"
+                return ENDED, last, f"{s.id}/{last}"
+            wall = int(time.time() * 1000)
+            for m in reversed(self.pre_marks):
+                if m.end_ns is None and m.session is None:
+                    m.end_ns, m.end_wall_ms = self.clock(), wall
+                    self._journal("MARK_END", m.key, f"fim da partida marcada sem gravação ({(m.end_ns - m.ns) / 1e9:.1f} s)")
+                    return ENDED, f"marcada às {iso(m.wall_ms)[11:19]}", m.key
+            m = _PreMark(f"marca-{iso(wall)}", self.clock(), wall)
+            self.pre_marks.append(m)
+            self._journal("MARK_START", m.key, "partida marcada sem gravação em andamento; abre a próxima sessão")
+            return ARMED, None, m.key
+
+    def _journal(self, event, key, details):
+        """Diario global das marcacoes feitas fora de gravacao (marcas.csv na pasta das sessoes)."""
         try:
             os.makedirs(self.store.root, exist_ok=True)
             path = os.path.join(self.store.root, "marcas.csv")
             new = not os.path.exists(path)
             with open(path, "a", encoding="utf-8", newline="") as f:
                 if new:
-                    f.write(csv_line(["hora", "evento", "detalhes"]) + "\n")
-                f.write(csv_line([iso(int(time.time() * 1000)), "MARK_WITHOUT_RECORDING",
-                                  "partida marcada sem gravação em andamento; abre a próxima sessão"]) + "\n")
+                    f.write(csv_line(["hora", "evento", "marca", "detalhes"]) + "\n")
+                f.write(csv_line([iso(int(time.time() * 1000)), event, key, details]) + "\n")
         except OSError:
             pass
-        return ARMED, None
 
-    def set_outcome(self, attempt, outcome):
-        s = self.current if self.current and any(w.id == attempt for w in self.current.attempt_windows()) else self.last
-        if s:
-            s.set_outcome(attempt, outcome)
+    def set_outcome(self, key, outcome):
+        """Resultado pela chave de mark() (mesmo depois do fim da gravacao, e nunca em outra sessao com o mesmo
+        "T1"). Devolve True se o resultado foi gravado."""
+        with self._lock:
+            for m in self.pre_marks:
+                if m.key == key:
+                    self._journal("MARK_RESULT", key, outcome)
+                    if m.session is None:
+                        return True
+                    if m.attempt:
+                        return m.session.set_outcome(m.attempt, outcome)
+                    m.session.note("MARK_RESULT", f"resultado da partida marcada antes da gravação ({m.key}): {outcome}")
+                    return True
+            sid, _, attempt = key.rpartition("/")
+            s = self.recent.get(sid)
+            return bool(s and s.set_outcome(attempt, outcome))
+
+    def _pending_marks(self, cfg):
+        """Ha marcacao recente esperando gravacao? As vencidas saem (registradas no diario)."""
+        with self._lock:
+            now = self.clock()
+            keep = []
+            for m in self.pre_marks:
+                if m.session is None and (now - m.ns) // 1_000_000 > cfg.mark_valid_ms:
+                    self._journal("MARK_EXPIRED", m.key, f"nenhuma gravação começou em {cfg.mark_valid_ms // 60_000} min "
+                                                         "(adaptador fora de alcance?)")
+                else:
+                    keep.append(m)
+            while len(keep) > 20 and keep[0].session is not None:
+                keep.pop(0)
+            self.pre_marks = keep
+            return any(m.session is None for m in keep)
+
+    def _attach_marks(self, s, now):
+        """Leva as marcacoes feitas antes da gravacao para a sessao: a aberta vira a tentativa (horario real no
+        evento); a ja encerrada fica registrada com o horario real, sem inventar amostras da janela."""
+        with self._lock:
+            for m in [m for m in self.pre_marks if m.session is None]:
+                m.session = s
+                ago = (now - m.ns) / 1e9
+                if m.end_ns is None:
+                    aid = s.toggle_attempt()
+                    if not aid:
+                        continue
+                    m.attempt = aid
+                    s.event("ATTEMPT_MARKED_EARLY", f"tentativa marcada às {iso(m.wall_ms)}, {ago:.1f} s antes do início da "
+                                                    f"gravação ({m.key}); o começo do giro pode não ter amostras")
+                else:
+                    s.event("ATTEMPT_BEFORE_RECORDING",
+                            f"partida marcada de {iso(m.wall_ms)} a {iso(m.end_wall_ms or m.wall_ms)} "
+                            f"({(m.end_ns - m.ns) / 1e9:.1f} s, {m.key}), antes de a gravação abrir: sem leituras da ECU "
+                            "nessa janela; não é RPM zero")
+                    s.protect(f"partida marcada antes da gravação ({m.key})")
 
     def _pause(self, ms):
         left = ms
@@ -132,6 +211,9 @@ class AutoRecorder:
                     report = None
                 if report is None or not report.complete:
                     break
+                # volta a vigiar com o adaptador em uso (o da reconexao, se a captura reconectou)
+                if self.last_elm is not None:
+                    elm = self.last_elm
             self.lost_adapter_at = self.clock()
             try:
                 elm.close()
@@ -144,13 +226,24 @@ class AutoRecorder:
         para gravar, ou None se o adaptador caiu ou o modo foi desligado."""
         self.status("Adaptador conectado; vigiando (central sem responder ainda)")
         while self.is_enabled():
-            if self.armed_at is not None:
-                if (self.clock() - self.armed_at) // 1_000_000 <= cfg.mark_valid_ms:
-                    return "partida marcada pelo usuário"
-                self.armed_at = None
+            if self._pending_marks(cfg):
+                return "partida marcada pelo usuário"
             q = elm.request("0100", 1000)
             if q.status == QueryStatus.TRANSPORT_ERROR:
                 return None
+            # init com a ignicao desligada: protocolo desconhecido ("A0") e a resposta da central, quando ela acorda,
+            # chega num formato que o programa nao interpreta. Rele o ATDPN e repete o 0100.
+            if not elm.protocol_detected and q.status not in (QueryStatus.NO_DATA, QueryStatus.TIMEOUT):
+                change = elm.refresh_protocol()
+                if change:
+                    self.identity.append(f"protocolo {change} (ATDPN) quando a central acordou")
+                    q = elm.request("0100", 1000)
+                    if q.status == QueryStatus.TRANSPORT_ERROR:
+                        return None
+            if q.ok:
+                change = elm.update_signature(q)
+                if change:
+                    self.identity.append(f"identificação da ECU {change}")
             vq, v = elm.adapter_voltage()
             if vq.status == QueryStatus.TRANSPORT_ERROR:
                 return None
@@ -165,7 +258,12 @@ class AutoRecorder:
                 return f"queda de tensão no ATRV ({fmt(rest)} -> {fmt(v)} V): possível partida"
             if v is not None and rest is not None and rest < 13.0 and v >= 13.3:
                 return f"tensão de carga no ATRV ({fmt(v)} V): motor provavelmente funcionando"
-            self._pause(cfg.ecu_poll_ms)
+            # espera em fatias curtas: uma marcacao feita agora abre a gravacao sem esperar o proximo ciclo
+            left = cfg.ecu_poll_ms
+            while left > 0 and self.is_enabled() and not self._pending_marks(cfg):
+                st = min(left, 100)
+                self.sleep(st)
+                left -= st
         return None
 
     def record(self, elm, cfg=None, reason="central respondeu"):
@@ -185,6 +283,18 @@ class AutoRecorder:
                     adapter=elm.id_text or "", inicio_motivo=reason)
         if caps.vin:
             meta["vin"] = caps.vin
+        # perfil da preparacao com a central ainda nao identificada nesta conexao: vale so como provisorio
+        confirmed = bool(caps.ecu) and caps.ecu == elm.ecu_signature
+        if not caps.saved_at:
+            meta["identificacao_ecu"] = "sem preparação"
+        elif confirmed:
+            meta["identificacao_ecu"] = "confirmada"
+        elif not elm.ecu_signature:
+            meta["identificacao_ecu"] = "provisória: a central ainda não respondeu ao 0100 nesta conexão"
+        else:
+            meta["identificacao_ecu"] = "provisória: preparação sem identificação da central (refaça a varredura)"
+        if not elm.protocol_detected:
+            meta["protocolo_status"] = "não detectado (adaptador iniciado com a central desligada)"
         s = self.store.start("auto", columns(caps, full is not None), meta)
         if self.chain is None:
             self.chain = s.id
@@ -198,19 +308,27 @@ class AutoRecorder:
         if gap_ms is not None:
             s.event("GAP", f"{gap_ms // 1000} s sem gravação desde {self.last_id}: o que aconteceu nesse intervalo "
                            "(sem Bluetooth, adaptador dormindo ou carro desligado) não foi registrado")
+        if not confirmed and caps.saved_at:
+            s.event("ECU_UNCONFIRMED", f"perfil {meta['identificacao_ecu']}")
+        for i in self.identity:
+            s.event("ECU_IDENTIFIED", i)
+        self.identity = []
         self._write_pre_roll(s)
-        if self.armed_at is not None:
-            ago = (now - self.armed_at) // 1_000_000 // 1000
-            self.armed_at = None
-            s.toggle_attempt()
-            s.event("ATTEMPT_MARKED_EARLY", f"marcada {ago} s antes do início da gravação")
+        self._attach_marks(s, now)
+        with self._lock:
+            self.recent[s.id] = s
+            while len(self.recent) > 20:
+                self.recent.pop(next(iter(self.recent)))
         self.current = s
+        cap = None
         try:
-            report = CrankCapture(elm, s, caps, self.timing(cfg), reconnect=self.connect, sleep=self.sleep,
-                                  full=full is not None, dtc_snapshots=True).run(self.is_enabled, self.on_cycle)
+            cap = CrankCapture(elm, s, caps, self.timing(cfg), reconnect=self.connect, sleep=self.sleep,
+                               full=full is not None, dtc_snapshots=True)
+            report = cap.run(self.is_enabled, self.on_cycle)
         finally:
             self.current = None
             self.last = s
+            self.last_elm = cap.elm if cap is not None else elm
             self.last_end = self.clock()
             self.last_id = s.id
         self.on_report(s, report)

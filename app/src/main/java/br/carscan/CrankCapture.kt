@@ -164,6 +164,11 @@ class CrankCapture(
     private val dtcSnapshots: Boolean = false,
 ) {
     private var elm: Elm327 = elm
+    /** Adaptador em uso (troca numa reconexao): quem chamou continua com este depois do fim. */
+    val currentElm: Elm327 get() = elm
+    /** DIDs da preparacao suspensos: a reconexao achou outra ECU (identificacao diferente da preparacao). */
+    private var didsSuspended = false
+    private var lastProtocolCheckMs: Long? = null
     private val leanCaps = caps.copy(dids = caps.dids.filter { it in Discovery.CRANK_DIDS })
     private val leanChannels = CrankProfile.channels(leanCaps, false)
     private val fullChannels = if (full) CrankProfile.channels(caps, true) else leanChannels
@@ -228,6 +233,7 @@ class CrankCapture(
         var best: Channel? = null
         var bestScore = 1.0
         for (ch in channels) {
+            if (didsSuspended && ch.did != null) continue
             val p = effectivePeriod(ch)
             val last = state.getValue(ch.key).lastMs ?: (startMs - p)
             val score = (now - last).toDouble() / p
@@ -364,6 +370,7 @@ class CrankCapture(
             }
             QueryStatus.PARSE_ERROR, QueryStatus.UNEXPECTED_RESPONSE -> {
                 timeoutsInRow = 0
+                checkProtocol(now)
                 if (!rpmUnavailableLogged) {
                     rpmUnavailableLogged = true
                     session.event("RPM_UNAVAILABLE", "resposta inválida ao 010C ($status): não prova que a ECU está ativa nem parada")
@@ -391,6 +398,7 @@ class CrankCapture(
                 }
                 Obd.Probe.INVALID, Obd.Probe.ADAPTER -> {
                     noAnswerInRow = 0
+                    if (kind == Obd.Probe.INVALID) checkProtocol(now)
                     session.event("ECU_PROBE", "0100 ${p.status} [${p.raw}]: confirmação inconclusiva, silêncio não declarado")
                     return
                 }
@@ -410,6 +418,22 @@ class CrankCapture(
         }
         val a = session.attemptId
         if (silent && a != null && a !in lostConfirmed) lostDuringAttempt(a, status)
+    }
+
+    /**
+     * Com o protocolo desconhecido (adaptador iniciado com a ignicao desligada), uma resposta ilegivel pode ser a
+     * central acordando num formato que o app ainda nao espera: rele o ATDPN (no maximo 1 vez por segundo).
+     */
+    private fun checkProtocol(now: Long) {
+        if (elm.protocolDetected) return
+        if (lastProtocolCheckMs?.let { now - it < 1000 } == true) return
+        lastProtocolCheckMs = now
+        val change = try { elm.refreshProtocol() } catch (e: java.io.IOException) { throw TransportLost(e.message ?: "Bluetooth") }
+        if (change != null) {
+            rpmUnavailableLogged = false
+            session.event("PROTOCOL_DETECTED", "protocolo $change (ATDPN) depois de a central acordar; leituras anteriores no formato antigo")
+            session.putMeta(mapOf("protocol" to elm.protocol))
+        }
     }
 
     private fun endSilence(now: Long, why: String) {
@@ -463,7 +487,9 @@ class CrankCapture(
     /** Uma consulta de falhas, so com a ECU respondendo e fora de tentativa. Devolve true se usou o ciclo. */
     private fun dtcStep(): Boolean {
         val job = dtcJobs.firstOrNull() ?: return false
-        if (silent || session.attemptId != null || okStreak < timing.dtcAfterOkCycles) return false
+        // so com o motor funcionando estavel: com a chave ligada e o motor parado, uma consulta de falhas poderia
+        // ocupar o adaptador bem no comeco do giro
+        if (silent || session.attemptId != null || okStreak < timing.dtcAfterOkCycles || !stableRunning(session.elapsedMs())) return false
         val mode = job.modes.removeFirst()
         val reads = try { Obd.dtcRead(elm, mode, timing.dtcTimeoutMs) } catch (e: java.io.IOException) { throw TransportLost(e.message ?: "Bluetooth") }
         session.dtcRows(job.label, reads)
@@ -545,6 +571,12 @@ class CrankCapture(
             timeoutsInRow = 0
             if (e.isCan11 && caps.dids.isNotEmpty()) Obd.selectRenault(e)
             val p = runCatching { e.request("0100", timing.pidTimeoutMs, rx) }.getOrNull()
+            val ecuChange = p?.takeIf { it.ok }?.let { e.updateSignature(it) }
+            if (caps.ecu.isNotEmpty() && e.ecuSignature.isNotEmpty() && e.ecuSignature != caps.ecu && caps.dids.isNotEmpty() && !didsSuspended) {
+                didsSuspended = true
+                session.event("ECU_CHANGED", "identificação ${e.ecuSignature} diferente da preparação (${caps.ecu}): " +
+                    "DIDs da preparação suspensos nesta gravação; RPM e tensão continuam")
+            } else if (ecuChange != null) session.event("ECU_IDENTIFIED", "identificação da ECU $ecuChange")
             session.event("RECONNECTED", "adaptador pronto; protocolo ${e.protocol}; ECU ${
                 if (p?.ok == true) "respondeu ao 0100" else "sem resposta ao 0100 (${p?.status})"}" +
                 if (e.initIssues.isNotEmpty()) "; inicialização: ${e.initIssues.joinToString(", ")}" else "")
