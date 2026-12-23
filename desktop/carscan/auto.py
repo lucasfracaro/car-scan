@@ -215,6 +215,9 @@ class AutoRecorder:
                 self.status(f"Adaptador fora de alcance; nova tentativa em {wait // 1000} s")
                 self._pause(wait)
                 continue
+            # mesma escolha de adaptador: aproveita a medicao de leitura rapida da ultima conexao
+            if self.last_elm is not None and not elm.speed.measured:
+                elm.speed = self.last_elm.speed
             while self.is_enabled():
                 reason = self._watch(elm, cfg)
                 if reason is None:

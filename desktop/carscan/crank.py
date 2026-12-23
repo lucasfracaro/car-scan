@@ -3,7 +3,7 @@ import time
 from collections import Counter
 from dataclasses import dataclass, field, replace
 
-from . import obd
+from . import fast_read, obd
 from .elm import QueryStatus, TransportError
 from .obd import RENAULT_BY_DID, fmt
 from .session import Cell, Column, Outcome, iso
@@ -67,12 +67,23 @@ PERIODS = {
     "0105": 5000, "010F": 5000,
     "2008": 10000, "FD8B": 10000,
 }
-OTHER_PID_MS = 2000
-OTHER_DID_MS = 3000
+# Perfil completo, pelo que os sinais fizeram nas gravacoes do carro (dez/2026): sincronismo, bomba e estado do motor
+# mudam em instantes; contadores, adaptacoes e batentes nao mudaram em minutos. O resto usa OTHER_FULL_MS.
+FULL_PERIODS = {k: ms for ms, keys in {
+    500: "2016 2014 2161 281C 2010",
+    1000: "ATRV 0142 2162 2005",
+    1500: "2004 240B 2449 202E 2807 2414 2003",
+    3000: "244A 2031 2030 2033 2246 284D 284E 2850 2059 2025 2C04 200E 2099 2822 2021 2022 0103 0106 0107",
+    60_000: "2036 2047 206D 209A 20DC 210E 2156 215B 215D 218D 222D 2241 2457 245D 2493 2494 24C4 24C9 281B 2841 2842 "
+            "2843 2844 2847 2848 2849 284A 2851 2852 2873 2881 28B1 2C03 F423 0121 0131",
+}.items() for k in keys.split()}
+OTHER_FULL_MS = 10_000
+# perfil completo: pedidos entre duas leituras de RPM (cada linha de dados.csv junta esses pedidos)
+READS_PER_ROW = 4
 
 
-def period(key, default=2000):
-    return PERIODS.get(key, default)
+def period(key, full=False):
+    return FULL_PERIODS.get(key, OTHER_FULL_MS) if full else PERIODS.get(key, 2000)
 
 
 def profile_pids(caps, full):
@@ -83,12 +94,12 @@ def profile_pids(caps, full):
 
 
 def channels(caps, full=False):
-    out = [Channel("ATRV", period("ATRV"))]
+    out = [Channel("ATRV", period("ATRV", full))]
     for pid in profile_pids(caps, full):
         k = f"01{pid:02X}"
-        out.append(Channel(k, period(k, OTHER_PID_MS), pid=pid))
+        out.append(Channel(k, period(k, full), pid=pid))
     for did in caps.dids:
-        out.append(Channel(did, period(did, OTHER_DID_MS), did=did))
+        out.append(Channel(did, period(did, full), did=did))
     return sorted(out, key=lambda c: c.period_ms)
 
 
@@ -187,10 +198,12 @@ class _DtcJob:
 class CrankCapture:
     """Le RPM em todo ciclo e os demais sinais intercalados por prioridade, gravando tudo em disco.
     Com full, usa o perfil completo so com o motor funcionando estavel e fora de tentativa; na partida, sem
-    resposta ou com rotacao instavel, volta ao perfil enxuto. Tolera a ECU sumir e a porta cair."""
+    resposta ou com rotacao instavel, volta ao perfil enxuto. Tolera a ECU sumir e a porta cair.
+    Com complete (modo Renault, o padrao), o perfil completo vale o tempo todo, tambem com o motor parado; so durante
+    o giro (tentativa marcada, ou sincronismo ativo abaixo de 500 rpm) fica nos sinais da partida."""
 
     def __init__(self, elm, session, caps, timing=None, reconnect=None, sleep=None, full=False, dtc_snapshots=False,
-                 better_profile=None):
+                 better_profile=None, complete=False):
         self.elm = elm
         self.session = session
         self.caps = caps
@@ -213,9 +226,15 @@ class CrankCapture:
         self._last_protocol_check = None
         lean_caps = replace(caps, dids=[d for d in caps.dids if d in _crank_dids()])
         self.lean = channels(lean_caps, False)
-        self.full_channels = channels(caps, True) if full else self.lean
+        self.complete = complete
+        self.full_channels = channels(caps, True) if full or complete else self.lean
         self.channels = self.full_channels
-        self.use_full = False
+        self.use_full = complete
+        self.latest = {}          # ultima leitura de cada coluna (celula, ms), para a tela
+        self.did_length = {}      # bytes de cada DID: sem isso ele nao entra num pedido de varios
+        self.multi_fails = 0
+        self.last_sync = None
+        self.last_rpm = None
         self.rpm, self.volts, self.ecu_volts, self.loss, self.silences = [], [], [], [], []
         self.rpm_total = self.rpm_ok = 0
         self.last_ok_rpm_ms = None
@@ -249,10 +268,13 @@ class CrankCapture:
         factor = 1 << min(s.fails - 2, 8)
         return min(ch.period_ms * factor, max(self.timing.max_backoff_ms, ch.period_ms))
 
-    def _pick_due(self, chs, now):
+    def _pick_due(self, chs, now, accept=lambda c: True):
         """Canal mais atrasado; o ainda nao lido conta como lido um periodo antes do inicio (sem furar a fila)."""
-        best, best_score = None, 1.0
+        # perfil completo: sem nenhum vencido, adianta o mais proximo de vencer em vez de deixar o adaptador parado
+        best, best_score = None, 0.0 if self.use_full else 1.0
         for ch in chs:
+            if not accept(ch):
+                continue
             if (self.dids_suspended or self.dids_pending) and ch.did is not None:
                 continue
             p = self._effective_period(ch)
@@ -296,6 +318,47 @@ class CrankCapture:
             lst.append(p)
         return p if mn is None or p.volts < mn.volts else mn
 
+    def _companions(self, first, chs, now, accept):
+        """Sinais que cabem no mesmo pedido de first: DIDs de tamanho conhecido, pela mesma ordem de atraso."""
+        group = [first]
+        if not self.elm.speed.multi_did or first.did not in self.did_length:
+            return group
+
+        def fits(c):
+            return c not in group and c.did is not None and c.did in self.did_length and self.state[c.key].fails == 0
+        while len(group) < fast_read.GROUP:
+            nxt = self._pick_due(chs, now, lambda c: fits(c) and accept(c)) or self._pick_due(chs, now, fits)
+            if nxt is None:
+                break
+            group.append(nxt)
+        return group
+
+    def _read_next(self, chs, cells, line, accept=lambda c: True):
+        """Le o canal mais atrasado (e, se a central aceitar, mais dois no mesmo pedido). None se nenhum venceu;
+        senao, True se a leitura cruzou a marcacao de tentativa."""
+        now = self.session.elapsed_ms()
+        ch = self._pick_due(chs, now, accept)
+        if ch is None:
+            return None
+        group = self._companions(ch, chs, now, accept)
+        if len(group) > 1:
+            rs, a, b = self._timed(lambda: obd.query_renault_multi(
+                self.elm, [c.did for c in group], self.did_length, self.timing.did_timeout_ms))
+            if rs is not None:
+                self.multi_fails = 0
+                for c, r in zip(group, rs):
+                    st = self.state[c.key]
+                    st.last_ms = now
+                    st.reads += 1
+                    st.fails = 0 if self._take_did(r, a, b, cells, line) else st.fails + 1
+                return b
+            self.multi_fails += 1
+            if self.multi_fails >= 2:
+                self.elm.speed = replace(self.elm.speed, multi_did=False, multi_hint=False)
+                self.session.event("READ_SPEED", f"pedido de vários sinais falhou {self.multi_fails} vezes seguidas: "
+                                                 "volta a um sinal por pedido")
+        return self._read_channel(ch, cells, line)
+
     def _read_channel(self, ch, cells, line):
         """Le um canal; devolve True se a leitura cruzou a marcacao de tentativa."""
         st = self.state[ch.key]
@@ -322,34 +385,44 @@ class CrankCapture:
         else:
             did = ch.did
             r, a, b = self._timed(lambda: obd.query_renault(self.elm, did, self.timing.did_timeout_ms))
-            sigs = RENAULT_BY_DID.get(did, [])
-            success = r.status == QueryStatus.OK and all(x in r.values for x in sigs)
-            self._cover(a, ch.key, success)
-            for sig in sigs:
-                s = r.status_of(sig)
-                x = r.values.get(sig)
-                self.session.sample(sig_id(sig), sig.unit, s, x, r.query, a, "FRONTEIRA_TENTATIVA" if b else "OK")
-                cells[sig_id(sig)] = Cell(x, s)
-                line.append(f"\n   {sig.name}: {fmt(x) if x is not None else s} {sig.unit if x is not None else ''}")
-                if x is None or b:
-                    continue
-                p = SigPoint(self.session.elapsed_ms(), a, x)
-                if did in ("2016", "2014"):
-                    lst = self.sync.setdefault(sig.name, [])
-                    if all(q.value != x for q in lst):
-                        lst.append(p)
-                if did == "2162":
-                    prev = self.last_loss
-                    if prev is not None and x != prev:
-                        self.session.event("SYNC_COUNTER_CHANGE", f"{fmt(prev)} -> {fmt(x)}" +
-                                           (" (diminuiu: possível reinício da ECU ou estouro)" if x < prev else ""))
-                    if (prev is None or x != prev) and len(self.loss) < 1000:
-                        self.loss.append(p)
-                    self.last_loss = x
-            if r.status == QueryStatus.TRANSPORT_ERROR:
-                raise _TransportLost(r.query.error or "porta")
+            success = self._take_did(r, a, b, cells, line)
+            if success:
+                self.did_length[did] = obd.did_length(r)
         st.fails = 0 if success else st.fails + 1
         return b
+
+    def _take_did(self, r, a, b, cells, line):
+        """Registra a leitura de um DID; devolve True se trouxe todos os sinais."""
+        did = r.did
+        sigs = RENAULT_BY_DID.get(did, [])
+        success = r.status == QueryStatus.OK and all(x in r.values for x in sigs)
+        self._cover(a, did, success)
+        for sig in sigs:
+            s = r.status_of(sig)
+            x = r.values.get(sig)
+            self.session.sample(sig_id(sig), sig.unit, s, x, r.query, a, "FRONTEIRA_TENTATIVA" if b else "OK")
+            cells[sig_id(sig)] = Cell(x, s)
+            line.append(f"\n   {sig.name}: {fmt(x) if x is not None else s} {sig.unit if x is not None else ''}")
+            if did == "2016":
+                self.last_sync = x
+            if x is None or b:
+                continue
+            p = SigPoint(self.session.elapsed_ms(), a, x)
+            if did in ("2016", "2014"):
+                lst = self.sync.setdefault(sig.name, [])
+                if all(q.value != x for q in lst):
+                    lst.append(p)
+            if did == "2162":
+                prev = self.last_loss
+                if prev is not None and x != prev:
+                    self.session.event("SYNC_COUNTER_CHANGE", f"{fmt(prev)} -> {fmt(x)}" +
+                                       (" (diminuiu: possível reinício da ECU ou estouro)" if x < prev else ""))
+                if (prev is None or x != prev) and len(self.loss) < 1000:
+                    self.loss.append(p)
+                self.last_loss = x
+        if r.status == QueryStatus.TRANSPORT_ERROR:
+            raise _TransportLost(r.query.error or "porta")
+        return success
 
     def _probe(self):
         self._last_probe_ms = self.session.elapsed_ms()
@@ -534,15 +607,22 @@ class CrankCapture:
         else:
             self.session.event("ADAPTER_UNRESPONSIVE", f"confirmação inconclusiva (0100 {p.status}, {atrv}): perda da ECU não confirmada")
 
+    def _cranking(self):
+        """Motor de partida girando sem marcacao: ha sincronismo e a rotacao esta abaixo da marcha lenta. So a rotacao
+        nao serve: com o motor parado a central repete a ultima que leu (ex.: 283 rpm com sincronismo 0)."""
+        return bool(self.last_sync) and self.last_rpm is not None and self.last_rpm < 500
+
     def _choose_profile(self, now):
-        if not self.full:
+        if not self.full and not self.complete:
             return self.lean
         stable = self.stable_since is not None and now - self.stable_since >= 5000
         want = (self.session.attempt_id is None and not self.silent and stable
                 and (self.last_silence_end is None or now - self.last_silence_end > 10_000))
+        if self.complete:
+            want = self.session.attempt_id is None and not self.silent and not self._cranking()
         if want != self.use_full:
             self.use_full = want
-            self.session.event("PROFILE_SWITCH", "perfil completo (motor funcionando estável)" if want
+            self.session.event("PROFILE_SWITCH", f"perfil completo ({'fora do giro' if self.complete else 'motor funcionando estável'})" if want
                                else "perfil de partida (sinais críticos)")
         return self.full_channels if self.use_full else self.lean
 
@@ -572,6 +652,28 @@ class CrankCapture:
             self.session.event("DTC_SNAPSHOT", self.session.dtc_summary(job.label, job.reads))
         return True
 
+    def _measure_speed(self):
+        """Mede a leitura rapida uma vez por conexao, so com o motor estavel e fora de tentativa (nunca num giro)."""
+        now = self.session.elapsed_ms()
+        stable = self.stable_since is not None and now - self.stable_since >= 5000
+        if self.elm.speed.measured or not self.elm.is_can11 or self.silent or self.session.attempt_id is not None or not stable:
+            return
+        try:
+            fast_read.measure(self.elm, self.timing.did_timeout_ms)
+        except (TransportError, OSError) as e:
+            raise _TransportLost(str(e))
+        self.session.event("READ_SPEED", self.elm.speed.note)
+
+    def table(self):
+        """Tabela para a tela, na ordem das colunas: ultimo valor de cada sinal e a idade, se tiver mais de 5 s."""
+        now = self.session.elapsed_ms()
+        out = []
+        for c in self.session.columns:
+            cell, ms = self.latest.get(c.id, (None, now))
+            v = "..." if cell is None else (f"{fmt(cell.value)} {c.unit}" if cell.status == QueryStatus.OK else str(cell.status))
+            out.append(f"{c.label:<50} {v}" + (f"  (há {(now - ms) // 1000} s)" if now - ms > 5000 else ""))
+        return "\n".join(out)
+
     def _cycle(self, is_running, on_cycle):
         wall = self.session.wall_ms()
         ms = self.session.elapsed_ms()
@@ -593,6 +695,7 @@ class CrankCapture:
                 self.last_ok_rpm_ms = now
             else:
                 self.ok_streak = 0
+            self.last_rpm = v
             if a is not None or b:
                 self.rpm.append(RpmPoint(now, a, r.status, v, b))
             self._cover(a, "010C", r.status == QueryStatus.OK and not b)
@@ -613,11 +716,24 @@ class CrankCapture:
                     boundary = self._read_channel(ch, cells, line) or boundary
                 line.append("  (ECU sem resposta)")
             elif is_running() and not self._dtc_step():
+                self._measure_speed()
                 chs = self._choose_profile(self.session.elapsed_ms())
-                ch = self._pick_due(chs, self.session.elapsed_ms())
-                if ch:
-                    boundary = self._read_channel(ch, cells, line) or boundary
+                for i in range(READS_PER_ROW if self.use_full else 1):
+                    # marcaram um giro (ou Ctrl+C) no meio da linha: volta ja para a RPM e os sinais da partida
+                    if i > 0 and (not is_running() or self.session.attempt_id != cur or self._cranking()):
+                        break
+                    got = None
+                    if self.use_full and i % 2 == 1:
+                        # metade dos pedidos vai para sinais ainda nao lidos, para a tabela encher logo no comeco
+                        got = self._read_next(chs, cells, line, lambda c: self.state[c.key].reads == 0)
+                    if got is None:
+                        got = self._read_next(chs, cells, line)
+                    if got is None:
+                        break
+                    boundary = got or boundary
         finally:
+            at = self.session.elapsed_ms()
+            self.latest.update((cid, (c, at)) for cid, c in cells.items())
             self.session.row(cells, wall, ms, "FRONTEIRA_TENTATIVA" if boundary else "OK", row_attempt)
             att = f" [{self.session.attempt_id}]" if self.session.attempt_id else ""
             on_cycle(iso(wall)[11:23] + att + "  " + "".join(line))
@@ -651,7 +767,10 @@ class CrankCapture:
                 continue
             if not is_running():
                 return False
+            if not e.speed.measured:
+                e.speed = self.elm.speed  # mesmo adaptador: aproveita a medicao da conexao anterior
             self.elm = e
+            self.did_length.clear()
             self.reconnects += 1
             self.no_answer = self.timeouts = 0
             if e.is_can11 and self.caps.dids:
@@ -703,6 +822,8 @@ class CrankCapture:
         transport_ok = True
         segmented = False
         try:
+            if self.elm.speed.measured:
+                self.session.event("READ_SPEED", self.elm.speed.note)
             self._queue_dtc("inicio")
             while is_running():
                 limit = self.timing.close_after_silence_ms

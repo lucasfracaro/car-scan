@@ -85,6 +85,15 @@ class Elm327(
         private set
     var log: ((String) -> Unit)? = null
 
+    /** Atalhos de leitura medidos nesta conexao (ver [FastRead]). */
+    @Volatile var speed = ReadSpeed()
+    /** Cabecalho apontado so para a injecao: so entao "1 resposta" quer dizer a resposta certa. */
+    private var ecuHeader = false
+    /** Pedidos em que o numero de respostas esperadas nao funcionou nesta conexao. */
+    private val plainOnly = mutableSetOf<String>()
+
+    fun nowNanos(): Long = nanoTime()
+
     private var needsResync = false
     private var failedResyncs = 0
     /** Texto do ATI na inicializacao (ex.: "ELM327 v1.5"): marca inequivoca de fronteira na ressincronizacao. */
@@ -216,6 +225,8 @@ class Elm327(
         val orph = orphan.toString().replace(">", " ").replace("\r", " ").replace(Regex("\\s+"), " ").trim()
         log?.invoke(">> $cmd  << ${lines.joinToString(" | ")}${if (prompt) "" else "  [sem prompt]"}" +
             if (orph.isNotEmpty()) "  [descartado: $orph]" else "")
+        if (cmd == "ATZ") ecuHeader = false
+        if (cmd.startsWith("ATSH")) ecuHeader = cmd == "ATSH${RenaultDuster.TX}" && lines.any { it.uppercase() == "OK" }
         return Exchange(cmd, lines, prompt, start, finished, orph)
     }
 
@@ -225,10 +236,27 @@ class Elm327(
      * Consulta de diagnostico (servico OBD/UDS em hexadecimal) com resultado estruturado.
      * Nunca lanca excecao de E/S: queda do Bluetooth vira [QueryStatus.TRANSPORT_ERROR].
      * [expectedRx] restringe a resposta a um modulo (ex.: 7E8).
+     * [frames] = quadros esperados: vai como ultimo digito do pedido e o adaptador devolve o resultado assim que eles
+     * chegam, sem esperar o prazo por mais respostas. So vale com o cabecalho apontado para a injecao. Se a resposta
+     * vier cortada, recusada pelo adaptador ou "pendente", repete o pedido comum ([retryPlain]).
      */
-    fun request(cmd: String, timeoutMs: Long = 5000, expectedRx: String? = null): QueryResult {
+    fun request(cmd: String, timeoutMs: Long = 5000, expectedRx: String? = null, frames: Int? = null,
+                retryPlain: Boolean = true): QueryResult {
+        if (frames == null || frames !in 1..15 || !ecuHeader || cmd in plainOnly) return requestOnce(cmd, cmd, timeoutMs, expectedRx)
+        val fast = requestOnce(cmd, cmd + "%X".format(frames), timeoutMs, expectedRx)
+        val suspect = fast.status == QueryStatus.PARSE_ERROR || fast.status == QueryStatus.UNEXPECTED_RESPONSE ||
+            fast.status == QueryStatus.ADAPTER_ERROR ||
+            (fast.status == QueryStatus.NEGATIVE_RESPONSE && fast.responses.values.any { it.size >= 3 && it[2] == 0x78 })
+        if (!suspect || !retryPlain) return fast
+        val plain = requestOnce(cmd, cmd, timeoutMs, expectedRx)
+        if (plain.ok) plainOnly.add(cmd)
+        return plain
+    }
+
+    /** [cmd] e o pedido logico (registrado na gravacao); [wire] e o texto enviado ao adaptador. */
+    private fun requestOnce(cmd: String, wire: String, timeoutMs: Long, expectedRx: String?): QueryResult {
         val ex = try {
-            exchange(cmd, timeoutMs)
+            exchange(wire, timeoutMs)
         } catch (e: IOException) {
             return QueryResult(cmd, QueryStatus.TRANSPORT_ERROR, error = e.message ?: e.javaClass.simpleName)
         }

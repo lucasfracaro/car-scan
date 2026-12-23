@@ -205,7 +205,7 @@ def supported_pids(elm, mode=1, timeout_ms=5000, deadline=None, clock=None):
 
 def query_pid(elm, pid, mode=1, timeout_ms=5000, expected_rx=None):
     """Le um PID devolvendo tambem o motivo quando nao ha valor (NO DATA, timeout, NRC...)."""
-    q = elm.request(_cmd(mode, pid), timeout_ms, expected_rx)
+    q = elm.request(_cmd(mode, pid), timeout_ms, expected_rx, frames=1 if mode == 1 and elm.speed.count_hint else None)
     if not q.ok:
         return PidResult(q)
     resp = {k: v for k, v in q.responses.items() if expected_rx is None or k == expected_rx}
@@ -338,18 +338,50 @@ def read_vin(elm, timeout_ms=5000):
 def query_renault(elm, did, timeout_ms=1500):
     """Le um DID Renault (servico 22) na injecao. Precisa de select_renault antes."""
     did = did.upper()
-    q = elm.request("22" + did, timeout_ms, RENAULT_RX)
+    q = elm.request("22" + did, timeout_ms, RENAULT_RX, frames=1 if elm.speed.count_hint else None)
     if not q.ok:
         return DidResult(did, q)
     d = q.responses.get(RENAULT_RX, [])
     if len(d) < 4 or d[0] != 0x62 or f"{d[1]:02X}{d[2]:02X}" != did:
         return DidResult(did, q.with_status(QueryStatus.UNEXPECTED_RESPONSE, q.raw))
+    return DidResult(did, q, _decode_did(did, d[3:]))
+
+
+def _decode_did(did, payload):
     values = {}
     for sig in RENAULT_BY_DID.get(did, []):
-        v = sig.decode(d[3:])
+        v = sig.decode(payload)
         if v is not None:
             values[sig] = v
-    return DidResult(did, q, values)
+    return values
+
+
+def did_length(r):
+    """Bytes de dados que a central mandou para o DID (sem o eco 62 DID DID)."""
+    return len(r.query.responses.get(RENAULT_RX, [])) - 3
+
+
+def query_renault_multi(elm, dids, lengths, timeout_ms=1500, hint=None, retry_plain=True):
+    """Le varios DIDs num pedido so. lengths = tamanho de cada um, aprendido na leitura individual. So aceita a resposta
+    com todos os DIDs, na ordem pedida e com o tamanho exato; senao devolve None e quem chamou le um por um."""
+    if hint is None:
+        hint = elm.speed.multi_hint
+    total = 1 + sum(2 + lengths[d] for d in dids)
+    frames = 1 if total <= 7 else 1 + total // 7
+    q = elm.request("22" + "".join(dids), timeout_ms, RENAULT_RX, frames if hint else None, retry_plain)
+    if q.status == QueryStatus.TRANSPORT_ERROR:
+        return [DidResult(d, q) for d in dids]
+    d = q.responses.get(RENAULT_RX, [])
+    if not q.ok or len(d) != total or d[0] != 0x62:
+        return None
+    out, i = [], 1
+    for did in dids:
+        if f"{d[i]:02X}{d[i + 1]:02X}" != did.upper():
+            return None
+        end = i + 2 + lengths[did]
+        out.append(DidResult(did, q, _decode_did(did, d[i + 2:end])))
+        i = end
+    return out
 
 
 def select_renault(elm):

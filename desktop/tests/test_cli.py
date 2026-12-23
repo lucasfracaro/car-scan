@@ -70,6 +70,17 @@ class CliTest(TmpCase):
         self.assertEqual("aovivo", s.kind)
         self.assertEqual("800", wide_rows(s.dir)[0]["Rotacao (rpm)"])
 
+    def test_renault_is_the_default_command_and_feeds_crank_mode(self):
+        out = self.run_cli()
+        self.assertIn("Resumo:", out)
+        (s,) = SessionStore(os.path.join(self.tmp, "sessoes")).list()
+        self.assertEqual(("renault", "COMPLETE"), (s.kind, s.status))
+        rows = wide_rows(s.dir)
+        self.assertTrue(rows and all(r["rpm_status"] == "OK" for r in rows))
+        self.assertIn("did_2016_0_8_status", rows[0])
+        out = self.run_cli("partida")
+        self.assertNotIn("Sem preparação salva", out)
+
     def test_adapter_check(self):
         out = self.run_cli("testar-adaptador")
         self.assertIn("Firmware não oficial: informa a versão 1.5", out)

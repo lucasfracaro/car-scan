@@ -47,11 +47,27 @@ object CrankProfile {
         "2008" to 10000L, "FD8B" to 10000L,
     )
 
-    /** Periodo dos sinais fora da lista de partida (perfil completo). */
-    const val OTHER_PID_MS = 2000L
-    const val OTHER_DID_MS = 3000L
+    /**
+     * Periodos do perfil completo, pelo que os sinais fizeram nas gravacoes do carro (dez/2026): sincronismo, bomba e
+     * estado do motor mudam em instantes; contadores, adaptacoes e batentes nao mudaram em minutos. O que nao
+     * estiver aqui usa [OTHER_FULL_MS].
+     */
+    val FULL_PERIODS: Map<String, Long> = buildMap {
+        for (k in listOf("2016", "2014", "2161", "281C", "2010")) put(k, 500L)
+        for (k in listOf("ATRV", "0142", "2162", "2005")) put(k, 1000L)
+        for (k in listOf("2004", "240B", "2449", "202E", "2807", "2414", "2003")) put(k, 1500L)
+        for (k in listOf("244A", "2031", "2030", "2033", "2246", "284D", "284E", "2850", "2059", "2025", "2C04", "200E",
+            "2099", "2822", "2021", "2022", "0103", "0106", "0107")) put(k, 3000L)
+        for (k in listOf("2036", "2047", "206D", "209A", "20DC", "210E", "2156", "215B", "215D", "218D", "222D", "2241",
+            "2457", "245D", "2493", "2494", "24C4", "24C9", "281B", "2841", "2842", "2843", "2844", "2847", "2848", "2849",
+            "284A", "2851", "2852", "2873", "2881", "28B1", "2C03", "F423", "0121", "0131")) put(k, 60_000L)
+    }
+    const val OTHER_FULL_MS = 10_000L
+    /** Perfil completo: pedidos entre duas leituras de RPM (cada linha de dados.csv junta esses pedidos). */
+    const val READS_PER_ROW = 4
 
-    fun period(key: String, default: Long = 2000L) = PERIODS[key] ?: default
+    fun period(key: String, full: Boolean = false) =
+        if (full) FULL_PERIODS[key] ?: OTHER_FULL_MS else PERIODS[key] ?: 2000L
 
     /** PIDs padrao que o perfil le (alem do 010C). [full] = todos os que a central anuncia e o app decodifica. */
     fun pids(caps: Capabilities, full: Boolean): List<Int> {
@@ -68,9 +84,9 @@ object CrankProfile {
      * [full] = perfil completo (gravacao automatica): todos os PIDs e DIDs que responderam.
      */
     fun channels(caps: Capabilities, full: Boolean = false): List<Channel> {
-        val out = mutableListOf(Channel("ATRV", period("ATRV")))
-        for (pid in pids(caps, full)) out.add(Channel("01%02X".format(pid), period("01%02X".format(pid), OTHER_PID_MS), pid = pid))
-        for (did in caps.dids) out.add(Channel(did, period(did, OTHER_DID_MS), did = did))
+        val out = mutableListOf(Channel("ATRV", period("ATRV", full)))
+        for (pid in pids(caps, full)) out.add(Channel("01%02X".format(pid), period("01%02X".format(pid), full), pid = pid))
+        for (did in caps.dids) out.add(Channel(did, period(did, full), did = did))
         return out.sortedBy { it.periodMs }
     }
 
@@ -152,6 +168,8 @@ data class CrankTiming(
  * em disco. Tolera a ECU sumir (chave desligada) e o Bluetooth cair (reconexao limitada).
  * Com [full], usa o perfil completo so com o motor funcionando estavel e fora de tentativa; na partida, sem
  * resposta ou com rotacao instavel, volta ao perfil enxuto de partida.
+ * Com [complete] (modo Renault, o padrao), o perfil completo vale o tempo todo, tambem com o motor parado; so
+ * durante o giro (tentativa marcada, ou sincronismo ativo abaixo de 500 rpm) fica nos sinais da partida.
  * Somente leitura: nao envia comando de atuador, escrita ou apagamento de falhas.
  */
 class CrankCapture(
@@ -170,6 +188,7 @@ class CrankCapture(
      * perfil preparado (esta funcao devolve true), a sessao fecha fora de tentativa e a proxima usa esse perfil.
      */
     private val betterProfile: ((Elm327) -> Boolean)? = null,
+    private val complete: Boolean = false,
 ) {
     private var elm: Elm327 = elm
     /** Adaptador em uso (troca numa reconexao): quem chamou continua com este depois do fim. */
@@ -185,8 +204,17 @@ class CrankCapture(
     private var lastProtocolCheckMs: Long? = null
     private val leanCaps = caps.copy(dids = caps.dids.filter { it in Discovery.CRANK_DIDS })
     private val leanChannels = CrankProfile.channels(leanCaps, false)
-    private val fullChannels = if (full) CrankProfile.channels(caps, true) else leanChannels
-    private var useFull = false
+    private val fullChannels = if (full || complete) CrankProfile.channels(caps, true) else leanChannels
+    private var useFull = complete
+
+    /** Ultima leitura de cada coluna, para a tela. */
+    data class Latest(val cell: Cell, val ms: Long)
+    private val latest = HashMap<String, Latest>()
+    /** Bytes de cada DID, aprendidos na leitura individual: sem isso ele nao entra num pedido de varios. */
+    private val didLength = HashMap<String, Int>()
+    private var multiFails = 0
+    private var lastSync: Double? = null
+    private var lastRpm: Double? = null
 
     private class TransportLost(msg: String) : Exception(msg)
 
@@ -243,10 +271,12 @@ class CrankCapture(
      * O canal secundario mais atrasado em relacao ao seu periodo, ou null se nenhum venceu. Canal ainda nao lido
      * conta como lido um periodo antes do inicio: entra na disputa pela prioridade, sem furar a fila dos rapidos.
      */
-    private fun pickDue(channels: List<Channel>, now: Long): Channel? {
+    private fun pickDue(channels: List<Channel>, now: Long, accept: (Channel) -> Boolean = { true }): Channel? {
         var best: Channel? = null
-        var bestScore = 1.0
+        // perfil completo: sem nenhum vencido, adianta o mais proximo de vencer em vez de deixar o adaptador parado
+        var bestScore = if (useFull) 0.0 else 1.0
         for (ch in channels) {
+            if (!accept(ch)) continue
             if ((didsSuspended || didsPending) && ch.did != null) continue
             val p = effectivePeriod(ch)
             val last = state.getValue(ch.key).lastMs ?: (startMs - p)
@@ -283,6 +313,47 @@ class CrankCapture(
         return if (min == null || p.volts < min.volts) p else min
     }
 
+    /** Sinais que cabem no mesmo pedido de [first]: DIDs de tamanho conhecido, pela mesma ordem de atraso. */
+    private fun companions(first: Channel, channels: List<Channel>, now: Long, accept: (Channel) -> Boolean): List<Channel> {
+        val group = mutableListOf(first)
+        if (!elm.speed.multiDid || first.did !in didLength) return group
+        while (group.size < FastRead.GROUP) {
+            fun fits(c: Channel) = c !in group && c.did != null && c.did in didLength && state.getValue(c.key).fails == 0
+            val next = pickDue(channels, now) { fits(it) && accept(it) } ?: pickDue(channels, now, ::fits) ?: break
+            group.add(next)
+        }
+        return group
+    }
+
+    /**
+     * Le o canal mais atrasado (e, se a central aceitar, mais dois no mesmo pedido). Null se nenhum venceu;
+     * senao, true se a leitura cruzou a marcacao de tentativa.
+     */
+    private fun readNext(channels: List<Channel>, cells: MutableMap<String, Cell>, line: StringBuilder,
+                         accept: (Channel) -> Boolean = { true }): Boolean? {
+        val now = session.elapsedMs()
+        val ch = pickDue(channels, now, accept) ?: return null
+        val group = companions(ch, channels, now, accept)
+        if (group.size > 1) {
+            val (rs, a, b) = timed { Obd.queryRenaultMulti(elm, group.map { it.did!! }, didLength, timing.didTimeoutMs) }
+            if (rs != null) {
+                multiFails = 0
+                for ((c, r) in group.zip(rs)) {
+                    val st = state.getValue(c.key)
+                    st.lastMs = now
+                    st.reads++
+                    if (takeDid(r, a, b, cells, line)) st.fails = 0 else st.fails++
+                }
+                return b
+            }
+            if (++multiFails >= 2) {
+                elm.speed = elm.speed.copy(multiDid = false, multiHint = false)
+                session.event("READ_SPEED", "pedido de vários sinais falhou $multiFails vezes seguidas: volta a um sinal por pedido")
+            }
+        }
+        return readChannel(ch, cells, line)
+    }
+
     /** Le um canal; devolve true se a leitura cruzou a marcacao de tentativa. */
     private fun readChannel(ch: Channel, cells: MutableMap<String, Cell>, line: StringBuilder): Boolean {
         val st = state.getValue(ch.key)
@@ -316,35 +387,43 @@ class CrankCapture(
                 val did = ch.did!!
                 val (r, a, b) = timed { Obd.queryRenault(elm, did, timing.didTimeoutMs) }
                 boundary = b
-                val sigs = RenaultDuster.BY_DID[did].orEmpty()
-                // DID so conta como lido se trouxe todos os sinais (resposta OK sem valores e falha de campo)
-                success = r.status == QueryStatus.OK && sigs.all { it in r.values }
-                cover(a, ch.key, success)
-                for (sig in sigs) {
-                    val s = r.statusOf(sig)
-                    val x = r.values[sig]
-                    session.sample(CrankProfile.sigId(sig), sig.unit, s, x, r.query, a, if (b) "FRONTEIRA_TENTATIVA" else "OK")
-                    cells[CrankProfile.sigId(sig)] = Cell(x, s)
-                    line.append("\n   ${sig.name}: ${x?.let(Obd::fmt) ?: s.name} ${if (x != null) sig.unit else ""}")
-                    if (x == null || b) continue  // leitura na fronteira da marcacao fica fora das contas
-                    val p = SigPoint(session.elapsedMs(), a, x)
-                    if (did == "2016" || did == "2014") {
-                        val l = sync.getOrPut(sig.name) { mutableListOf() }
-                        if (l.none { it.value == x }) l.add(p)
-                    }
-                    if (did == "2162") {
-                        val prev = lastLoss
-                        if (prev != null && x != prev) session.event("SYNC_COUNTER_CHANGE",
-                            "${Obd.fmt(prev)} -> ${Obd.fmt(x)}" + if (x < prev) " (diminuiu: possível reinício da ECU ou estouro)" else "")
-                        if (prev == null || x != prev) { if (loss.size < 1000) loss.add(p) }
-                        lastLoss = x
-                    }
-                }
-                if (r.status == QueryStatus.TRANSPORT_ERROR) throw TransportLost(r.query.error ?: "Bluetooth")
+                success = takeDid(r, a, b, cells, line)
+                if (success) didLength[did] = Obd.didLength(r)
             }
         }
         if (success) st.fails = 0 else st.fails++
         return boundary
+    }
+
+    /** Registra a leitura de um DID; devolve true se trouxe todos os sinais (OK sem valores e falha de campo). */
+    private fun takeDid(r: DidResult, a: String?, b: Boolean, cells: MutableMap<String, Cell>, line: StringBuilder): Boolean {
+        val did = r.did
+        val sigs = RenaultDuster.BY_DID[did].orEmpty()
+        val success = r.status == QueryStatus.OK && sigs.all { it in r.values }
+        cover(a, did, success)
+        for (sig in sigs) {
+            val s = r.statusOf(sig)
+            val x = r.values[sig]
+            session.sample(CrankProfile.sigId(sig), sig.unit, s, x, r.query, a, if (b) "FRONTEIRA_TENTATIVA" else "OK")
+            cells[CrankProfile.sigId(sig)] = Cell(x, s)
+            line.append("\n   ${sig.name}: ${x?.let(Obd::fmt) ?: s.name} ${if (x != null) sig.unit else ""}")
+            if (did == "2016") lastSync = x
+            if (x == null || b) continue  // leitura na fronteira da marcacao fica fora das contas
+            val p = SigPoint(session.elapsedMs(), a, x)
+            if (did == "2016" || did == "2014") {
+                val l = sync.getOrPut(sig.name) { mutableListOf() }
+                if (l.none { it.value == x }) l.add(p)
+            }
+            if (did == "2162") {
+                val prev = lastLoss
+                if (prev != null && x != prev) session.event("SYNC_COUNTER_CHANGE",
+                    "${Obd.fmt(prev)} -> ${Obd.fmt(x)}" + if (x < prev) " (diminuiu: possível reinício da ECU ou estouro)" else "")
+                if (prev == null || x != prev) { if (loss.size < 1000) loss.add(p) }
+                lastLoss = x
+            }
+        }
+        if (r.status == QueryStatus.TRANSPORT_ERROR) throw TransportLost(r.query.error ?: "Bluetooth")
+        return success
     }
 
     /** Confirma com 0100. Erro de transporte interrompe; o resto volta classificado. */
@@ -543,12 +622,18 @@ class CrankCapture(
     /** Motor funcionando estavel: RPM valida e acima de 500 sem interrupcao ha pelo menos 5 s. */
     private fun stableRunning(now: Long): Boolean = stableSince?.let { now - it >= 5000 } ?: false
 
+    /**
+     * Motor de partida girando sem marcacao: ha sincronismo e a rotacao esta abaixo da marcha lenta. So a rotacao
+     * nao serve: com o motor parado a central repete a ultima que leu (ex.: 283 rpm com sincronismo 0).
+     */
+    private fun cranking(): Boolean = (lastSync ?: 0.0) != 0.0 && (lastRpm?.let { it < 500.0 } ?: false)
+
     private fun chooseProfile(now: Long): List<Channel> {
-        if (!full) return leanChannels
-        val want = session.attemptId == null && !silent && stableRunning(now) && (lastSilenceEndMs?.let { now - it > 10_000 } ?: true)
+        if (!full && !complete) return leanChannels
+        val want = if (complete) session.attemptId == null && !silent && !cranking() else session.attemptId == null && !silent && stableRunning(now) && (lastSilenceEndMs?.let { now - it > 10_000 } ?: true)
         if (want != useFull) {
             useFull = want
-            session.event("PROFILE_SWITCH", if (want) "perfil completo (motor funcionando estável)" else "perfil de partida (sinais críticos)")
+            session.event("PROFILE_SWITCH", if (want) "perfil completo (${if (complete) "fora do giro" else "motor funcionando estável"})" else "perfil de partida (sinais críticos)")
         }
         return if (useFull) fullChannels else leanChannels
     }
@@ -571,6 +656,23 @@ class CrankCapture(
         return true
     }
 
+    /** Mede a leitura rapida uma vez por conexao, so com o motor estavel e fora de tentativa (nunca num giro). */
+    private fun measureSpeed() {
+        if (elm.speed.measured || !elm.isCan11 || silent || session.attemptId != null || !stableRunning(session.elapsedMs())) return
+        try { FastRead.measure(elm, timing.didTimeoutMs) } catch (e: java.io.IOException) { throw TransportLost(e.message ?: "Bluetooth") }
+        session.event("READ_SPEED", elm.speed.note)
+    }
+
+    /** Tabela para a tela, na ordem das colunas: ultimo valor de cada sinal e a idade, se tiver mais de 5 s. */
+    fun table(): String {
+        val now = session.elapsedMs()
+        return session.columns.joinToString("\n") { c ->
+            val l = latest[c.id]
+            val v = when { l == null -> "..."; l.cell.status != QueryStatus.OK -> l.cell.status.name; else -> "${Obd.fmt(l.cell.value ?: "")} ${c.unit}" }
+            "%-34s %s".format(c.label, v) + (l?.takeIf { now - it.ms > 5000 }?.let { "  (há ${(now - it.ms) / 1000} s)" } ?: "")
+        }
+    }
+
     private fun cycle(isRunning: () -> Boolean, onCycle: (String) -> Unit) {
         val wall = session.wallMs()
         val ms = session.elapsedMs()
@@ -591,6 +693,7 @@ class CrankCapture(
                 lastOkRpmMs?.let { maxGap = maxOf(maxGap ?: 0, now - it) }
                 lastOkRpmMs = now
             } else okStreak = 0
+            lastRpm = v
             if (a != null || b) rpm.add(RpmPoint(now, a, r.status, v, b))
             cover(a, "010C", r.status == QueryStatus.OK && !b)
             stableSince = if (r.status == QueryStatus.OK && v != null && v >= 500.0) (stableSince ?: now) else null
@@ -607,10 +710,20 @@ class CrankCapture(
                 leanChannels.firstOrNull { it.isAdapterVoltage }?.let { boundary = readChannel(it, cells, line) || boundary }
                 line.append("  (ECU sem resposta)")
             } else if (isRunning() && !dtcStep()) {
+                measureSpeed()
                 val channels = chooseProfile(session.elapsedMs())
-                pickDue(channels, session.elapsedMs())?.let { boundary = readChannel(it, cells, line) || boundary }
+                val reads = if (useFull) CrankProfile.READS_PER_ROW else 1
+                for (i in 0 until reads) {
+                    // marcaram um giro (ou PARAR) no meio da linha: volta ja para a RPM e os sinais da partida
+                    if (i > 0 && (!isRunning() || session.attemptId != cur || cranking())) break
+                    // metade dos pedidos vai para sinais ainda nao lidos, para a tabela encher logo no comeco
+                    val fresh = if (useFull && i % 2 == 1) readNext(channels, cells, line) { state.getValue(it.key).reads == 0 } else null
+                    boundary = (fresh ?: readNext(channels, cells, line) ?: break) || boundary
+                }
             }
         } finally {
+            val at = session.elapsedMs()
+            for ((id, c) in cells) latest[id] = Latest(c, at)
             session.row(cells, wall, ms, if (boundary) "FRONTEIRA_TENTATIVA" else "OK", rowAttempt)
             onCycle(Csv.iso(wall).substring(11, 23) + (session.attemptId?.let { " [$it]" } ?: "") + "  " + line)
         }
@@ -640,7 +753,9 @@ class CrankCapture(
             session.event("RECONNECT_ATTEMPT", "${i + 1} de ${timing.reconnectDelaysMs.size}")
             val e = runCatching { rc() }.getOrNull() ?: continue
             if (!isRunning()) return false
+            if (!e.speed.measured) e.speed = elm.speed  // mesmo adaptador: aproveita a medicao da conexao anterior
             elm = e
+            didLength.clear()
             reconnects++
             noAnswerInRow = 0
             timeoutsInRow = 0
@@ -674,6 +789,7 @@ class CrankCapture(
         var transportOk = true
         var segmented = false
         try {
+            if (elm.speed.measured) session.event("READ_SPEED", elm.speed.note)
             queueDtc("inicio")
             while (isRunning()) {
                 val limit = timing.closeAfterSilenceMs

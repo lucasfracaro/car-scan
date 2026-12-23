@@ -44,6 +44,10 @@ class MainActivity : Activity() {
     private val store by lazy { SessionStore(File(filesDir, "sessions")) }
     /** Gravacao em andamento (para o botao Marcar giro). */
     @Volatile private var current: Session? = null
+    /** A leitura Renault (padrao) esta rodando: outros botoes podem encerra-la. */
+    @Volatile private var reading = false
+    /** Funcao pedida durante a leitura padrao; comeca quando ela fechar. */
+    @Volatile private var next: ((Elm327) -> Unit)? = null
     @Volatile private var lastSession: File? = null
     /** Sessoes ainda nao exportadas para Downloads (recuperadas ou com falha ao exportar). */
     private val pending = linkedSetOf<File>()
@@ -92,7 +96,7 @@ class MainActivity : Activity() {
         }
         root.addView(row("Conectar" to ::pickDevice, "Info" to { job(::info) }, "Falhas" to { job(::dtcs) },
             "Freeze frame" to { job(::freeze) }))
-        root.addView(row("Ao vivo" to { job(::live) }, "Partida" to { job(::crank) }, "Renault" to { job(::renault) },
+        root.addView(row("Renault" to ::startReading, "Partida" to { job(::crank) }, "Ao vivo" to { job(::live) },
             "Módulos" to { job(::modules) }))
         root.addView(row("PARAR" to ::stopJob, "Marcar giro" to ::markAttempt, "Salvar CSV" to ::saveCsv,
             "Apagar falhas" to ::confirmClear))
@@ -108,7 +112,7 @@ class MainActivity : Activity() {
         setContentView(root)
 
         print("Car Scan - leitor OBD2 para ELM327\n\n1. Pareie o ELM327 nas configurações de Bluetooth do Android (senha 1234 ou 0000).\n" +
-            "2. Ligue a chave do carro.\n3. Toque em Conectar.\n")
+            "2. Ligue a chave do carro.\n3. Toque em Conectar: a leitura Renault (completa) começa sozinha.\n")
         recoverSessions()
     }
 
@@ -153,25 +157,42 @@ class MainActivity : Activity() {
         if (AdapterOwner.owner == AutoService.OWNER) { print("A gravação automática está usando o adaptador. Desligue o Automático para usar os botões."); return }
         val e = elm
         if (e == null) { print("Conecte ao ELM327 primeiro."); return }
-        if (!gate.tryStart()) { busy(); return }
+        if (!gate.tryStart()) {
+            // a leitura padrao fica sempre rodando: outro botao a encerra e assume o lugar (menos com um giro marcado)
+            if (reading && current?.attemptId == null) {
+                next = f
+                if (gate.state == JobGate.State.RUNNING) print("Encerrando a leitura Renault para começar a outra função...")
+                gate.stop()
+            } else busy()
+            return
+        }
         worker.execute {
             try { f(e) } catch (ex: Exception) { print("Erro: ${ex.message}") } finally {
                 try { Obd.resetHeaders(elm ?: e) } catch (_: Exception) {}
+                reading = false
                 gate.finish() // so libera nova tarefa depois de fechar arquivos e restaurar o adaptador
+                ui { next?.let { n -> next = null; job(n) } }
             }
         }
+    }
+
+    /** Comeca o modo Renault (leitura padrao); se ele ja estiver rodando, nao reinicia. */
+    private fun startReading() {
+        if (reading) { print("A leitura Renault já está gravando."); return }
+        job { e -> reading = true; renault(e) }
     }
 
     private fun busy() = print(if (gate.state == JobGate.State.STOPPING) "Finalizando a tarefa anterior, aguarde." else "Aguarde ou toque em PARAR.")
 
     private fun stopJob() {
         if (gate.state == JobGate.State.RUNNING) print("Parando... (os dados ficam salvos)")
+        next = null
         gate.stop()
     }
 
     private fun markAttempt() {
         val s = current
-        if (s == null || s.kind != "partida") { print("Use \"Marcar giro\" durante o modo Partida."); return }
+        if (s == null || s.kind !in setOf("partida", "renault")) { print("Use \"Marcar giro\" com o modo Renault ou o Partida gravando."); return }
         val id = s.toggleAttempt()
         if (id != null) { print("\n>>> TENTATIVA $id: girando. Toque em \"Marcar giro\" de novo ao soltar a chave.\n"); return }
         val ended = s.lastAttempt?.id ?: return
@@ -215,6 +236,7 @@ class MainActivity : Activity() {
         if (!gate.tryStart()) { busy(); return }
         setStatus("Conectando a ${dev.name}...")
         worker.execute {
+            var ready = false
             try {
                 val (e, ver, first) = open(dev)
                 elm = e
@@ -226,8 +248,8 @@ class MainActivity : Activity() {
                 val ecuOk = e.parse(first).isNotEmpty()
                 setStatus("Adaptador: $ver | ${e.protocolName()} | ECU ${if (ecuOk) "respondeu" else "sem resposta"}")
                 print("Adaptador: $ver")
-                if (!ecuOk) print("Aviso: o adaptador conectou, mas a central não respondeu (${first.joinToString(" ")}). Chave ligada?")
-                else print("Carro respondeu. Pronto.")
+                if (!ecuOk) print("Aviso: o adaptador conectou, mas a central não respondeu (${first.joinToString(" ")}). Ligue a chave e toque em Renault.")
+                else { print("Carro respondeu. Começando a leitura Renault..."); ready = true }
             } catch (ex: Exception) {
                 try { socket?.close() } catch (_: Exception) {}
                 AdapterOwner.release(OWNER)
@@ -235,6 +257,7 @@ class MainActivity : Activity() {
                 print("Não conectou: ${ex.message}")
             } finally {
                 gate.finish()
+                if (ready) ui { if (!running && elm != null) startReading() }  // leitura padrao, sem tocar em nada
             }
         }
     }
@@ -341,7 +364,12 @@ class MainActivity : Activity() {
         val cols = listOf(Column("tensao_adaptador", "Tensão adaptador ATRV", "V")) + pids.map {
             Column("pid_01%02X".format(it), Obd.PIDS[it]?.name ?: "Sistema combustivel", Obd.PIDS[it]?.unit ?: "")
         }
+        if (e.isCan11) {
+            if (!e.speed.measured) FastRead.measure(e)
+            Obd.selectRenault(e)
+        }
         record(e, "aovivo", cols) { s ->
+            if (e.speed.measured) s.event("READ_SPEED", e.speed.note)
             while (running) {
                 val t0 = System.currentTimeMillis()
                 val wall = s.wallMs(); val ms = s.elapsedMs()
@@ -472,7 +500,10 @@ class MainActivity : Activity() {
 
     private fun crank(e: Elm327) {
         show("Preparando modo partida...")
-        val c = caps.get(e.protocol, ecu = e.ecuSignature) ?: run {
+        val saved = caps.get(e.protocol, ecu = e.ecuSignature)
+            // sem a preparacao, a varredura completa do modo Renault ja tem os sinais da partida
+            ?: caps.get(e.protocol, DiscoveryCache.SLOT_FULL, e.ecuSignature)?.let { f -> f.copy(dids = f.dids.filter { it in Discovery.CRANK_DIDS }) }
+        val c = saved ?: run {
             print("Sem preparação salva: gravando só rotação e tensão, para não perder o início da partida. " +
                 "Use \"Preparar partida\" com o carro funcionando para incluir os outros sinais.")
             Capabilities.minimal(e.protocol)
@@ -499,46 +530,51 @@ class MainActivity : Activity() {
         export(s.dir)
     }
 
+    /** Sinais da varredura completa guardada; na primeira vez, varre agora (uns 15 s) e guarda. Null se PARAR. */
+    private fun fullCaps(e: Elm327): Capabilities? {
+        caps.get(e.protocol, DiscoveryCache.SLOT_FULL, e.ecuSignature)?.takeIf { !it.aborted }?.let { return it }
+        print("Primeira vez neste carro: descobrindo todos os sinais que a central responde (só leitura, até 1 minuto)...")
+        val c = Discovery.run(e, timeoutMs = 400, budgetMs = 90_000, readVin = true, full = true, keepGoing = { running })
+        if (!running) return null
+        // sem nenhum sinal, a central pode so nao ter respondido agora: nao guarda, para tentar de novo na proxima
+        if (c.dids.isNotEmpty()) caps.save(c, DiscoveryCache.SLOT_FULL)
+        return c
+    }
+
+    /**
+     * Modo Renault, a leitura padrao (comeca sozinha ao conectar): RPM, tensoes, PIDs padrao e todos os sinais da
+     * injecao numa gravacao so. O que muda rapido e lido mais vezes; "Marcar giro" funciona aqui tambem.
+     */
     private fun renault(e: Elm327) {
-        if (!e.isCan11) { show("Os comandos Renault só funcionam em rede CAN 11 bits (protocolo ${e.protocol})."); return }
-        show("Procurando sinais Renault na injeção (7E0)...\nFonte: OBDb/Renault-Duster, CC BY-SA 4.0\n")
-        Obd.selectRenault(e)
-        val ok = mutableListOf<String>()
-        for (did in RenaultDuster.BY_DID.keys) {
-            if (!running) return
-            val r = Obd.queryRenault(e, did)
-            if (r.status == QueryStatus.TRANSPORT_ERROR) throw IOException(r.query.error ?: "Bluetooth")
-            if (r.status == QueryStatus.OK) ok.add(did)
-        }
-        print("${ok.size} de ${RenaultDuster.BY_DID.size} comandos responderam.")
-        if (ok.isEmpty()) { print("A central do seu carro não respondeu a esses comandos."); return }
-        val sigs = ok.flatMap { RenaultDuster.BY_DID[it].orEmpty() }
-        record(e, "renault", sigs.map { Column(CrankProfile.sigId(it), it.name, it.unit) }) { s ->
-            while (running) {
-                val t0 = System.currentTimeMillis()
-                val wall = s.wallMs(); val ms = s.elapsedMs()
-                val cells = LinkedHashMap<String, Cell>()
-                val sb = StringBuilder("RENAULT - INJEÇÃO (toque PARAR para terminar)\n\n")
-                try {
-                    for (did in ok) {
-                        if (!running) break
-                        val r = Obd.queryRenault(e, did)
-                        for (sig in RenaultDuster.BY_DID[did].orEmpty()) {
-                            val x = r.values[sig]
-                            val st = r.statusOf(sig)
-                            s.sample(CrankProfile.sigId(sig), sig.unit, st, x, r.query)
-                            cells[CrankProfile.sigId(sig)] = Cell(x, st)
-                            sb.append("%-34s %s %s\n".format(sig.name, x?.let(Obd::fmt) ?: st.name, sig.unit))
-                        }
-                        if (r.status == QueryStatus.TRANSPORT_ERROR) throw IOException(r.query.error ?: "Bluetooth")
-                    }
-                } finally {
-                    s.row(cells, wall, ms)
+        show("Preparando a leitura completa...\n")
+        val c = fullCaps(e) ?: return
+        if (c.dids.isEmpty()) print("A injeção não respondeu aos sinais Renault; gravando os sensores padrão.")
+        if (!e.speed.measured) { FastRead.measure(e); print(e.speed.note) }
+        if (!running) return
+        if (e.isCan11 && !Obd.selectRenault(e)) print("Aviso: o adaptador não confirmou o cabeçalho 7E0.")
+        val s = store.start("renault", CrankProfile.columns(c, full = true), meta(e) + mapOf("capacidades" to c.savedAt, "ecu" to e.ecuSignature))
+        s.event("PROFILE", "Renault (leitura completa); DIDs ${c.dids.joinToString(" ")}; sem resposta: " +
+            c.failed.entries.joinToString(" ") { "${it.key}=${it.value}" })
+        current = s
+        var lastShown = 0L
+        val capture = CrankCapture(e, s, c, reconnect = ::reconnect, dtcSnapshots = true, complete = true)
+        val report = try {
+            capture.run({ running }) {
+                val t = System.currentTimeMillis()
+                if (t - lastShown >= SCREEN_MS) {
+                    lastShown = t
+                    show("RENAULT - LEITURA COMPLETA (gravando; PARAR termina)\n" +
+                        (s.attemptId?.let { ">>> GIRO MARCADO ($it): toque em \"Marcar giro\" ao soltar a chave\n" }
+                            ?: "Vai dar partida? Toque em \"Marcar giro\" ao girar a chave\n") +
+                        "\n${capture.table()}\n\nDados: OBDb (CC BY-SA 4.0)")
                 }
-                sb.append("\nciclo: ${System.currentTimeMillis() - t0} ms\nDados: OBDb (CC BY-SA 4.0)")
-                show(sb.toString())
             }
+        } finally {
+            current = null
         }
+        print("")
+        report.summary().forEach(::print)
+        export(s.dir)
     }
 
     private fun modules(e: Elm327) {
@@ -655,6 +691,8 @@ class MainActivity : Activity() {
 
     companion object {
         private const val MAX_CHARS = 60_000
+        /** Intervalo minimo entre duas atualizacoes da tabela na tela (a gravacao nao espera por ela). */
+        private const val SCREEN_MS = 300L
         private const val OWNER = "manual"
     }
 }

@@ -44,10 +44,11 @@ object Discovery {
     /**
      * Testa os PIDs e DIDs. [full] = todos os DIDs do catalogo (varredura completa, para a gravacao automatica).
      * Cada pedido usa o menor entre [timeoutMs] e o tempo que resta; o que sobrar fica "NAO_TESTADO".
+     * [keepGoing] falso (PARAR) tambem interrompe e marca como abortada.
      * Um DID so entra se a resposta trouxer todos os bytes dos seus sinais.
      */
     fun run(elm: Elm327, timeoutMs: Long = 400, budgetMs: Long = 8000, readVin: Boolean = false, full: Boolean = false,
-            nanoTime: () -> Long = System::nanoTime): Capabilities {
+            nanoTime: () -> Long = System::nanoTime, keepGoing: () -> Boolean = { true }): Capabilities {
         val deadline = nanoTime() + budgetMs * 1_000_000
         fun left() = (deadline - nanoTime()) / 1_000_000
         fun t() = minOf(timeoutMs, left()).coerceAtLeast(1)
@@ -69,7 +70,7 @@ object Discovery {
             } else if (!Obd.selectRenault(elm)) failed["ATSH/ATCRA"] = "adaptador não confirmou o cabeçalho"
             for (did in candidates) {
                 if (did in failed) continue
-                if (left() <= 0) { failed[did] = "NAO_TESTADO"; aborted = true; continue }
+                if (left() <= 0 || !keepGoing()) { failed[did] = "NAO_TESTADO"; aborted = true; continue }
                 val r = Obd.queryRenault(elm, did, t())
                 if (r.status == QueryStatus.TRANSPORT_ERROR) throw java.io.IOException(r.query.error ?: "Bluetooth")
                 val sigs = RenaultDuster.BY_DID[did].orEmpty()

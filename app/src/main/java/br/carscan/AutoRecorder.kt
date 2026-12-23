@@ -177,6 +177,8 @@ class AutoRecorder(
                 continue
             }
             awake(true)
+            // mesma escolha de adaptador: aproveita a medicao de leitura rapida da ultima conexao
+            lastElm?.let { if (!elm.speed.measured) elm.speed = it.speed }
             var e: Elm327 = elm
             while (isEnabled()) {
                 val reason = watch(e, cfg) ?: break

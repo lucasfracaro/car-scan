@@ -33,9 +33,10 @@ class Capabilities:
         return Capabilities(protocol, {0x0C}, [], {}, None, "", CATALOG, True)
 
 
-def run(elm, timeout_ms=400, budget_ms=8000, read_vin=False, full=False, clock=time.monotonic_ns):
+def run(elm, timeout_ms=400, budget_ms=8000, read_vin=False, full=False, clock=time.monotonic_ns,
+        keep_going=lambda: True):
     """Testa PIDs e DIDs com prazo total. Cada pedido usa o menor entre timeout_ms e o que resta;
-    o que sobrar fica NAO_TESTADO. Um DID so entra se trouxer todos os bytes dos seus sinais."""
+    o que sobrar fica NAO_TESTADO (tambem quando keep_going() fica falso). Um DID so entra se trouxer todos os bytes dos seus sinais."""
     deadline = clock() + budget_ms * 1_000_000
 
     def left():
@@ -70,7 +71,7 @@ def run(elm, timeout_ms=400, budget_ms=8000, read_vin=False, full=False, clock=t
         for did in cands:
             if did in failed:
                 continue
-            if left() <= 0:
+            if left() <= 0 or not keep_going():
                 failed[did] = "NAO_TESTADO"
                 aborted = True
                 continue

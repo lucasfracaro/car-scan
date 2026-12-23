@@ -125,7 +125,7 @@ object Obd {
     /** Le um PID devolvendo tambem o motivo quando nao ha valor (NO DATA, timeout, NRC...). */
     fun queryPid(elm: Elm327, pid: Int, mode: Int = 1, timeoutMs: Long = 5000, expectedRx: String? = null): PidResult {
         val cmd = "%02X%02X".format(mode, pid) + if (mode == 2) "00" else ""
-        val q = elm.request(cmd, timeoutMs, expectedRx)
+        val q = elm.request(cmd, timeoutMs, expectedRx, frames = if (mode == 1 && elm.speed.countHint) 1 else null)
         if (!q.ok) return PidResult(q, null)
         val data = (if (expectedRx != null) q.responses.filterKeys { it == expectedRx } else q.responses)
             .let { firstEcu(it, 0x40 + mode) }
@@ -292,15 +292,43 @@ object Obd {
 
     /** Como [readRenault], mas preserva o motivo da falha e o status de cada sinal. */
     fun queryRenault(elm: Elm327, did: String, timeoutMs: Long = 1500): DidResult {
-        val q = elm.request("22$did", timeoutMs, RenaultDuster.RX)
+        val q = elm.request("22$did", timeoutMs, RenaultDuster.RX, frames = if (elm.speed.countHint) 1 else null)
         if (!q.ok) return DidResult(did, q, emptyMap())
         val d = q.responses[RenaultDuster.RX].orEmpty()
         if (d.size < 4 || d[0] != 0x62 || "%02X%02X".format(d[1], d[2]) != did.uppercase())
             return DidResult(did, q.withStatus(QueryStatus.UNEXPECTED_RESPONSE, q.raw), emptyMap())
-        val payload = d.drop(3)
+        return DidResult(did, q, decodeDid(did, d.drop(3)))
+    }
+
+    private fun decodeDid(did: String, payload: List<Int>): Map<RSig, Double> {
         val values = LinkedHashMap<RSig, Double>()
         for (sig in RenaultDuster.BY_DID[did].orEmpty()) sig.decode(payload)?.let { values[sig] = it }
-        return DidResult(did, q, values)
+        return values
+    }
+
+    /** Bytes de dados que a central mandou para o DID (sem o eco "62 DID DID"). */
+    fun didLength(r: DidResult): Int = r.query.responses[RenaultDuster.RX].orEmpty().size - 3
+
+    /**
+     * Le varios DIDs num pedido so (22 + ate 3 DIDs). [lengths] = tamanho de cada um, aprendido na leitura individual.
+     * So aceita a resposta com todos os DIDs, na ordem pedida e com o tamanho exato; qualquer outra coisa devolve
+     * null, e quem chamou le um por um. Queda do Bluetooth volta em todos os resultados.
+     */
+    fun queryRenaultMulti(elm: Elm327, dids: List<String>, lengths: Map<String, Int>, timeoutMs: Long = 1500,
+                          hint: Boolean = elm.speed.multiHint, retryPlain: Boolean = true): List<DidResult>? {
+        val total = 1 + dids.sumOf { 2 + lengths.getValue(it) }
+        val frames = if (total <= 7) 1 else 1 + (total - 6 + 6) / 7
+        val q = elm.request("22" + dids.joinToString(""), timeoutMs, RenaultDuster.RX, if (hint) frames else null, retryPlain)
+        if (q.status == QueryStatus.TRANSPORT_ERROR) return dids.map { DidResult(it, q, emptyMap()) }
+        if (!q.ok) return null
+        val d = q.responses[RenaultDuster.RX].orEmpty()
+        if (d.size != total || d[0] != 0x62) return null
+        var i = 1
+        return dids.map { did ->
+            if ("%02X%02X".format(d[i], d[i + 1]) != did.uppercase()) return null
+            val end = i + 2 + lengths.getValue(did)
+            DidResult(did, q, decodeDid(did, d.subList(i + 2, end))).also { i = end }
+        }
     }
 
     /** Aponta o adaptador para a injecao (7E0 -> 7E8). Devolve false se o ELM327 nao confirmou com OK. */
