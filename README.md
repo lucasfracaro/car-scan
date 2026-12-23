@@ -56,8 +56,22 @@ com o código NRC, `BUS_ERROR`, `ADAPTER_ERROR`, `TRANSPORT_ERROR`, `PARSE_ERROR
   São alvos: com um adaptador lento, todos esticam na mesma proporção.
 - Em `dados.csv`, sinal não lido naquela linha fica vazio com status `NOT_SAMPLED`. A tela mostra sempre o último valor
   de cada um, com a idade quando passa de 5 s.
-- Durante o giro (marcado, ou sincronismo ativo abaixo de 500 rpm) lê só os sinais da partida, para ter mais pontos.
 - Tolera desligar a chave e queda do Bluetooth, como o modo Partida.
+
+### Quando o motor gira e não pega
+
+Vale nos modos Renault, Partida e Automático, com ou sem marcação:
+
+- **Foco no giro**: o app reconhece o giro pelo sincronismo (`2016`) com rotação abaixo de 500 e passa a ler só rotação,
+  tensão, sincronismo e bomba. A rotação sozinha não serve: com o motor parado a central repete a última que leu.
+- **Falhas na hora**: se não pegou, lê logo os códigos da injeção e da UCH (imobilizador), só leitura, antes de você
+  desligar a chave. Espere alguns segundos com a chave ligada. Vai para `falhas.csv` (`falha_G1`); módulo que não responde
+  aparece como "sem resposta", nunca como "nenhuma falha".
+- **Comparação**: cada partida que pega vira a referência. A que falha mostra o que mudou e o próximo teste para o
+  mecânico (tela, `resumo.txt` e evento `SPIN_RESULT`). Não é diagnóstico.
+- **Sinais a confirmar**: imobilizador (`202D`), partida (`2048`), tempo de injeção (`2804`), bomba (`2862`, `2882`, `2885`,
+  `2887`), pós-ignição (`FDE5`) e alimentação 3 (`2023`) vêm de bases de outros Renault/Dacia. Só aparecem se a central
+  responder. Não há sinal público conhecido para o relé principal nem para o comando de cada injetor.
 
 ### Leitura rápida
 
@@ -150,6 +164,7 @@ Testes: `cd desktop && python -m unittest discover -s tests -t .` (não precisam
 
 ## Créditos
 
-Os sinais Renault vêm do [OBDb/Renault-Duster](https://github.com/OBDb/Renault-Duster),
+Os sinais Renault vêm do [OBDb/Renault-Duster](https://github.com/OBDb/Renault-Duster) (os "a confirmar", de
+[OBDb/Dacia](https://github.com/OBDb/Dacia) e [OBDb/Renault](https://github.com/OBDb/Renault)),
 licença [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). A base foi montada
 principalmente com Dusters europeus; nem todos os comandos podem responder na central brasileira.

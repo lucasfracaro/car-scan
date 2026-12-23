@@ -51,6 +51,7 @@ class AutoRecorder(
     private val awake: (Boolean) -> Unit = {},
     private val nanoTime: () -> Long = System::nanoTime,
     private val onCycle: (String) -> Unit = {},
+    private val goodStart: GoodStart? = null,
 ) {
     /** Sessao gravando agora (para marcar partida pela notificacao). */
     @Volatile var current: Session? = null
@@ -299,7 +300,7 @@ class AutoRecorder(
                 betterProfile = { e ->
                     val c = cache.get(e.protocol, DiscoveryCache.SLOT_FULL, e.ecuSignature) ?: cache.get(e.protocol, DiscoveryCache.SLOT_CRANK, e.ecuSignature)
                     c != null && c.ecu.isNotEmpty() && c.ecu == e.ecuSignature && c.ecu != caps.ecu
-                })
+                }, goodStart = goodStart, onSpin = { sp, _ -> status(SpinReport.headline(sp)) })
                 .also { capture = it }.run(isEnabled, onCycle)
         } finally {
             current = null

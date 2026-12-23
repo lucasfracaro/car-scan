@@ -7,7 +7,7 @@ import threading
 import time
 from dataclasses import dataclass
 
-from . import obd, retention
+from . import obd, retention, spin
 from .crank import ADAPTER_COLUMN, CrankCapture, CrankTiming, columns
 from .discovery import SLOT_CRANK, SLOT_FULL, Capabilities
 from .elm import QueryStatus
@@ -44,8 +44,10 @@ class _PreMark:
 
 class AutoRecorder:
     def __init__(self, connect, store, cache, settings, is_enabled, sleep=None, status=lambda s: None,
-                 meta=lambda: {}, timing=None, on_report=lambda s, r: None, on_cycle=lambda s: None, clock=time.monotonic_ns):
+                 meta=lambda: {}, timing=None, on_report=lambda s, r: None, on_cycle=lambda s: None, clock=time.monotonic_ns,
+                 good_start=None):
         self.connect = connect
+        self.good_start = good_start
         self.store = store
         self.cache = cache
         self.settings = settings
@@ -343,7 +345,8 @@ class AutoRecorder:
         cap = None
         try:
             cap = CrankCapture(elm, s, caps, self.timing(cfg), reconnect=self.connect, sleep=self.sleep,
-                               full=full is not None, dtc_snapshots=True, better_profile=self._better_profile(caps))
+                               full=full is not None, dtc_snapshots=True, better_profile=self._better_profile(caps),
+                               good_start=self.good_start, on_spin=lambda sp, _: self.status(spin.headline(sp)))
             report = cap.run(self.is_enabled, self.on_cycle)
         finally:
             self.current = None

@@ -41,6 +41,7 @@ class MainActivity : Activity() {
     private var adapterVersion = ""
     @Volatile private var device: BluetoothDevice? = null
     private val caps by lazy { DiscoveryCache(File(filesDir, "capacidades.properties")) }
+    private val goodStart by lazy { GoodStart(File(filesDir, AutoService.GOOD_START)) }
     private val store by lazy { SessionStore(File(filesDir, "sessions")) }
     /** Gravacao em andamento (para o botao Marcar giro). */
     @Volatile private var current: Session? = null
@@ -521,7 +522,8 @@ class MainActivity : Activity() {
             "Deixe a tela ligada e o app aberto durante a gravação.\n" +
             (if (extraNames.isEmpty()) "" else "Sinais Renault: ${extraNames.joinToString(", ")}\n") + "\n")
         val report = try {
-            CrankCapture(e, s, c, reconnect = ::reconnect, dtcSnapshots = true).run({ running }) { print(it) }
+            CrankCapture(e, s, c, reconnect = ::reconnect, dtcSnapshots = true, goodStart = goodStart,
+                onSpin = { _, l -> print("\n" + l.joinToString("\n") + "\n") }).run({ running }) { print(it) }
         } finally {
             current = null
         }
@@ -557,7 +559,7 @@ class MainActivity : Activity() {
             c.failed.entries.joinToString(" ") { "${it.key}=${it.value}" })
         current = s
         var lastShown = 0L
-        val capture = CrankCapture(e, s, c, reconnect = ::reconnect, dtcSnapshots = true, complete = true)
+        val capture = CrankCapture(e, s, c, reconnect = ::reconnect, dtcSnapshots = true, complete = true, goodStart = goodStart)
         val report = try {
             capture.run({ running }) {
                 val t = System.currentTimeMillis()
@@ -566,6 +568,7 @@ class MainActivity : Activity() {
                     show("RENAULT - LEITURA COMPLETA (gravando; PARAR termina)\n" +
                         (s.attemptId?.let { ">>> GIRO MARCADO ($it): toque em \"Marcar giro\" ao soltar a chave\n" }
                             ?: "Vai dar partida? Toque em \"Marcar giro\" ao girar a chave\n") +
+                        capture.lastSpin.joinToString("") { "$it\n" } +
                         "\n${capture.table()}\n\nDados: OBDb (CC BY-SA 4.0)")
                 }
             }

@@ -294,6 +294,36 @@ def dtc_read(elm, mode, timeout_ms=1500):
     return out
 
 
+# falhas proprias de modulos Renault (so leitura, sem abrir sessao de diagnostico): rotulo -> pedido, resposta
+FAULT_MODULES = {"INJ": ("7E0", "7E8"), "UCH": ("745", "765")}
+
+
+def module_dtc_read(elm, label, timeout_ms=600):
+    """Falhas de um modulo (19/17/18), com o status de cada pedido: sem resposta nunca vira "nenhuma falha".
+    Muda o cabecalho; quem chama restaura."""
+    tx, rx = FAULT_MODULES[label]
+    a, b = elm.send("ATSH" + tx), elm.send("ATCRA" + rx)
+    if not (any(l.upper() == "OK" for l in a) and any(l.upper() == "OK" for l in b)):
+        return [DtcRead(label, rx, QueryStatus.ADAPTER_ERROR, [], " ".join(a + b), f"cabeçalho {tx} não confirmado")]
+    out = []
+    for req, pos in (("1902FF", 0x59), ("17FF00", 0x57), ("1800FF00", 0x58), ("1902AF", 0x59)):
+        q = elm.request(req, timeout_ms, rx)
+        if q.status == QueryStatus.TRANSPORT_ERROR:
+            raise TransportError(q.error or "porta")
+        d = q.responses.get(rx, [])
+        head, size = (3, 4) if pos == 0x59 else (2, 3)
+        if q.ok and len(d) >= head and d[0] == pos and (len(d) - head) % size == 0:
+            codes = []
+            for i in range(head, len(d), size):
+                extra = f"-{d[i + 2]:02X} (st {d[i + 3]:02X})" if size == 4 else f" (st {d[i + 2]:02X})"
+                codes.append(dtc_to_str(d[i], d[i + 1]) + extra)
+            return out + [DtcRead(f"{label} {req}", rx, QueryStatus.OK, codes, q.raw)]
+        out.append(DtcRead(f"{label} {req}", rx, QueryStatus.PARSE_ERROR if q.ok else q.status, [], q.raw, q.error))
+        if len(out) == 2 and all(r.status == QueryStatus.NO_DATA for r in out):
+            break  # modulo mudo: nao gasta o tempo da falha
+    return out
+
+
 def dtc_snapshot(elm, timeout_ms=1500):
     """Foto das falhas OBD (somente leitura: 03, 07, 0A, 0101 e 0202). Nunca usa o modo 04."""
     out = []

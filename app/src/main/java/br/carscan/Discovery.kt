@@ -35,7 +35,8 @@ object Discovery {
     val CRANK_PIDS = listOf(0x0C, 0x42, 0x05, 0x0F)
 
     /** Candidatos Renault de partida, em ordem de prioridade. */
-    val CRANK_DIDS = listOf("2016", "2014", "2161", "2162", "2005", "200E", "2010", "281C", "2021", "2022", "2008", "FD8B")
+    val CRANK_DIDS = listOf("2016", "2014", "2161", "2162", "2005", "200E", "2010", "281C", "2021", "2022", "2008", "FD8B",
+        "202D", "2804", "2048", "2862", "2882")
 
     /** Identifica o catalogo inteiro (DIDs, posicao, escala e unidade), para invalidar caches velhos. */
     val CATALOG: String = "v2-" + Integer.toHexString((CRANK_DIDS.joinToString(",") + "|" +

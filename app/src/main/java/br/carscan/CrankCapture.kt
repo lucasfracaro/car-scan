@@ -54,10 +54,10 @@ object CrankProfile {
      */
     val FULL_PERIODS: Map<String, Long> = buildMap {
         for (k in listOf("2016", "2014", "2161", "281C", "2010")) put(k, 500L)
-        for (k in listOf("ATRV", "0142", "2162", "2005")) put(k, 1000L)
+        for (k in listOf("ATRV", "0142", "2162", "2005", "202D", "2804", "2048", "2862", "2882", "2885", "FDE5")) put(k, 1000L)
         for (k in listOf("2004", "240B", "2449", "202E", "2807", "2414", "2003")) put(k, 1500L)
         for (k in listOf("244A", "2031", "2030", "2033", "2246", "284D", "284E", "2850", "2059", "2025", "2C04", "200E",
-            "2099", "2822", "2021", "2022", "0103", "0106", "0107")) put(k, 3000L)
+            "2099", "2822", "2021", "2022", "2887", "0103", "0106", "0107")) put(k, 3000L)
         for (k in listOf("2036", "2047", "206D", "209A", "20DC", "210E", "2156", "215B", "215D", "218D", "222D", "2241",
             "2457", "245D", "2493", "2494", "24C4", "24C9", "281B", "2841", "2842", "2843", "2844", "2847", "2848", "2849",
             "284A", "2851", "2852", "2873", "2881", "28B1", "2C03", "F423", "0121", "0131")) put(k, 60_000L)
@@ -88,6 +88,16 @@ object CrankProfile {
         for (pid in pids(caps, full)) out.add(Channel("01%02X".format(pid), period("01%02X".format(pid), full), pid = pid))
         for (did in caps.dids) out.add(Channel(did, period(did, full), did = did))
         return out.sortedBy { it.periodMs }
+    }
+
+    /** Durante o giro: so tensao, sincronismo e bomba, alem da RPM em todo ciclo; e, mais espacados, os dois candidatos. */
+    private val FOCUS_PERIODS = linkedMapOf("2016" to 200L, "2014" to 200L, "281C" to 200L, "ATRV" to 300L, "2005" to 300L,
+        "202D" to 1000L, "2804" to 1000L)
+
+    fun focusChannels(caps: Capabilities): List<Channel> {
+        val out = channels(caps).filter { it.key in FOCUS_PERIODS }.map { it.copy(periodMs = FOCUS_PERIODS.getValue(it.key)) }
+        // sem a tensao da ECU pelo 2005, usa o PID padrao
+        return if (out.any { it.key == "2005" } || 0x42 !in caps.pids) out else out + Channel("0142", 300L, pid = 0x42)
     }
 
     fun pidColumn(pid: Int): Column = PID_COLUMNS[pid]
@@ -134,6 +144,8 @@ data class CrankReport(
     val attemptCoverage: Map<String, Map<String, Pair<Int, Int>>> = emptyMap(),
     /** A gravacao parou so para abrir um novo segmento (gravacao longa); continua na proxima sessao. */
     val segmented: Boolean = false,
+    /** Texto de cada giro reconhecido (ver [SpinReport]). */
+    val spins: List<String> = emptyList(),
 ) {
     fun summary(): List<String> = CrankAnalysis.summarize(this)
 }
@@ -169,7 +181,8 @@ data class CrankTiming(
  * Com [full], usa o perfil completo so com o motor funcionando estavel e fora de tentativa; na partida, sem
  * resposta ou com rotacao instavel, volta ao perfil enxuto de partida.
  * Com [complete] (modo Renault, o padrao), o perfil completo vale o tempo todo, tambem com o motor parado; so
- * durante o giro (tentativa marcada, ou sincronismo ativo abaixo de 500 rpm) fica nos sinais da partida.
+ * durante o giro (marcado, ou reconhecido por [SpinWatch]) le so o essencial ([CrankProfile.focusChannels]).
+ * Em todos os modos, um giro que nao pega dispara na hora a leitura de falhas da injecao e da UCH.
  * Somente leitura: nao envia comando de atuador, escrita ou apagamento de falhas.
  */
 class CrankCapture(
@@ -189,6 +202,10 @@ class CrankCapture(
      */
     private val betterProfile: ((Elm327) -> Boolean)? = null,
     private val complete: Boolean = false,
+    /** Ultima partida boa, para comparar com um giro que nao pega. */
+    private val goodStart: GoodStart? = null,
+    /** Chamado ao fim de cada giro reconhecido e de novo quando as falhas dele forem lidas, com o texto pronto. */
+    private val onSpin: (Spin, List<String>) -> Unit = { _, _ -> },
 ) {
     private var elm: Elm327 = elm
     /** Adaptador em uso (troca numa reconexao): quem chamou continua com este depois do fim. */
@@ -205,7 +222,15 @@ class CrankCapture(
     private val leanCaps = caps.copy(dids = caps.dids.filter { it in Discovery.CRANK_DIDS })
     private val leanChannels = CrankProfile.channels(leanCaps, false)
     private val fullChannels = if (full || complete) CrankProfile.channels(caps, true) else leanChannels
+    private val focusChannels = CrankProfile.focusChannels(leanCaps)
     private var useFull = complete
+    private var focus = false
+    private val spinWatch = SpinWatch()
+    private val spinLines = mutableListOf<String>()
+    private var failedSpin: Pair<Spin, List<String>>? = null
+    /** Texto do ultimo giro, para a tela. */
+    @Volatile var lastSpin: List<String> = emptyList()
+        private set
 
     /** Ultima leitura de cada coluna, para a tela. */
     data class Latest(val cell: Cell, val ms: Long)
@@ -213,8 +238,6 @@ class CrankCapture(
     /** Bytes de cada DID, aprendidos na leitura individual: sem isso ele nao entra num pedido de varios. */
     private val didLength = HashMap<String, Int>()
     private var multiFails = 0
-    private var lastSync: Double? = null
-    private var lastRpm: Double? = null
 
     private class TransportLost(msg: String) : Exception(msg)
 
@@ -250,7 +273,9 @@ class CrankCapture(
     private var okStreak = 0
 
     // fotos de falhas: uma consulta por ciclo, so com a ECU respondendo e fora de tentativa
-    private class DtcJob(val label: String, val modes: ArrayDeque<String>, val reads: MutableList<Obd.DtcRead> = mutableListOf())
+    private class DtcJob(val label: String, val modes: ArrayDeque<String>, val reads: MutableList<Obd.DtcRead> = mutableListOf(),
+                         /** Giro que nao pegou: le ja, com a chave ainda ligada, sem esperar motor estavel. */
+                         val urgent: Boolean = false)
     private val dtcJobs = ArrayDeque<DtcJob>()
     private var lastAttemptSeen: String? = null
 
@@ -274,7 +299,7 @@ class CrankCapture(
     private fun pickDue(channels: List<Channel>, now: Long, accept: (Channel) -> Boolean = { true }): Channel? {
         var best: Channel? = null
         // perfil completo: sem nenhum vencido, adianta o mais proximo de vencer em vez de deixar o adaptador parado
-        var bestScore = if (useFull) 0.0 else 1.0
+        var bestScore = if (useFull || focus) 0.0 else 1.0
         for (ch in channels) {
             if (!accept(ch)) continue
             if ((didsSuspended || didsPending) && ch.did != null) continue
@@ -369,6 +394,7 @@ class CrankCapture(
                 success = q.ok
                 cover(a, ch.key, success)
                 if (v != null && !b) voltsMin = addVolt(volts, VoltPoint(session.elapsedMs(), a, v), voltsMin)
+                if (v != null) spinWatch.volts(v)
                 line.append("  bat ${v?.let(Obd::fmt) ?: q.status.name}")
                 put(cells, CrankProfile.ADAPTER_COLUMN.id, "V", q, v, a, b)
             }
@@ -380,6 +406,7 @@ class CrankCapture(
                 cover(a, ch.key, success)
                 val value = (r.reading?.value as? Number)?.toDouble()
                 if (ch.pid == 0x42 && value != null && !b) ecuVoltsMin = addVolt(ecuVolts, VoltPoint(session.elapsedMs(), a, value), ecuVoltsMin)
+                if (ch.pid == 0x42 && value != null) spinWatch.ecuVolts(value)
                 line.append("  ${col.id} ${r.reading?.value?.let(Obd::fmt) ?: r.status.name}")
                 put(cells, col.id, col.unit, r.query, r.reading?.value, a, b)
             }
@@ -407,7 +434,7 @@ class CrankCapture(
             session.sample(CrankProfile.sigId(sig), sig.unit, s, x, r.query, a, if (b) "FRONTEIRA_TENTATIVA" else "OK")
             cells[CrankProfile.sigId(sig)] = Cell(x, s)
             line.append("\n   ${sig.name}: ${x?.let(Obd::fmt) ?: s.name} ${if (x != null) sig.unit else ""}")
-            if (did == "2016") lastSync = x
+            if (x != null) spinWatch.did(session.elapsedMs(), did, x)
             if (x == null || b) continue  // leitura na fronteira da marcacao fica fora das contas
             val p = SigPoint(session.elapsedMs(), a, x)
             if (did == "2016" || did == "2014") {
@@ -622,15 +649,58 @@ class CrankCapture(
     /** Motor funcionando estavel: RPM valida e acima de 500 sem interrupcao ha pelo menos 5 s. */
     private fun stableRunning(now: Long): Boolean = stableSince?.let { now - it >= 5000 } ?: false
 
-    /**
-     * Motor de partida girando sem marcacao: ha sincronismo e a rotacao esta abaixo da marcha lenta. So a rotacao
-     * nao serve: com o motor parado a central repete a ultima que leu (ex.: 283 rpm com sincronismo 0).
-     */
-    private fun cranking(): Boolean = (lastSync ?: 0.0) != 0.0 && (lastRpm?.let { it < 500.0 } ?: false)
+    /** Acompanha o giro; quando termina, registra o resultado e, se nao pegou, poe a leitura de falhas na frente. */
+    private fun trackSpin() {
+        spinWatch.update(session.elapsedMs(), session.attemptId, silent)?.let(::spinEnded)
+    }
+
+    private fun spinEnded(s: Spin) {
+        val ref = goodStart?.let { g -> runCatching { g.get(elm.ecuSignature) }.getOrNull() }
+        val lines = SpinReport.lines(s, ref)
+        spinLines.addAll(lines)
+        lastSpin = lines
+        session.event("SPIN_RESULT", lines.joinToString(" ") { it.trim() })
+        when (s.end) {
+            SpinEnd.STARTED -> runCatching { goodStart?.save(elm.ecuSignature, Csv.iso(session.wallMs()), s) }
+            SpinEnd.NOT_STARTED, SpinEnd.LOST -> {
+                session.protect("giro ${s.id} ${s.end.text}")
+                failedSpin = s to lines
+                if (s.end == SpinEnd.NOT_STARTED && dtcSnapshots && dtcJobs.none { it.urgent })
+                    dtcJobs.addFirst(DtcJob("falha_${s.id}", ArrayDeque(FAILED_SPIN_MODES.filter { elm.isCan11 || it !in Obd.FAULT_MODULES }), urgent = true))
+            }
+            SpinEnd.INTERRUPTED -> {}
+        }
+        onSpin(s, lines)
+    }
+
+    /** Junta os codigos lidos logo depois do giro ao texto dele. Sem resposta nao e "nenhuma falha". */
+    private fun spinFaults(job: DtcJob) {
+        val (s, lines) = failedSpin ?: return
+        val ok = job.reads.filter { it.status == QueryStatus.OK }
+        val parts = mutableListOf<String>()
+        fun part(name: String, match: (Obd.DtcRead) -> Boolean) {
+            val r = ok.filter(match)
+            parts.add("$name: " + if (r.isEmpty()) "sem resposta" else r.flatMap { it.codes }.distinct().joinToString(", ").ifEmpty { "nenhuma" })
+        }
+        part("injeção") { it.mode in listOf("03", "07") || it.mode.startsWith("INJ") }
+        part("imobilizador/UCH") { it.mode.startsWith("UCH") }
+        val text = "  Falhas lidas logo depois do giro: ${parts.joinToString("; ")}."
+        spinLines.add(spinLines.lastIndexOf(lines.last()) + 1, text)
+        lastSpin = lines + text
+        failedSpin = null
+        onSpin(s, lastSpin)
+    }
 
     private fun chooseProfile(now: Long): List<Channel> {
+        // giro em andamento, ou marcado e o motor ainda nao firmou: so o essencial, o mais rapido possivel
+        focus = spinWatch.active || (session.attemptId != null && !stableRunning(now))
+        val channels = chooseBase(now)
+        return if (focus) focusChannels else channels
+    }
+
+    private fun chooseBase(now: Long): List<Channel> {
         if (!full && !complete) return leanChannels
-        val want = if (complete) session.attemptId == null && !silent && !cranking() else session.attemptId == null && !silent && stableRunning(now) && (lastSilenceEndMs?.let { now - it > 10_000 } ?: true)
+        val want = if (complete) session.attemptId == null && !silent && !spinWatch.active else session.attemptId == null && !silent && stableRunning(now) && (lastSilenceEndMs?.let { now - it > 10_000 } ?: true)
         if (want != useFull) {
             useFull = want
             session.event("PROFILE_SWITCH", if (want) "perfil completo (${if (complete) "fora do giro" else "motor funcionando estável"})" else "perfil de partida (sinais críticos)")
@@ -645,15 +715,34 @@ class CrankCapture(
     /** Uma consulta de falhas, so com a ECU respondendo e fora de tentativa. Devolve true se usou o ciclo. */
     private fun dtcStep(): Boolean {
         val job = dtcJobs.firstOrNull() ?: return false
+        if (job.urgent) {
+            if (silent || spinWatch.active) return false
+            dtcQuery(job)
+            return true
+        }
         // so com o motor funcionando estavel: com a chave ligada e o motor parado, uma consulta de falhas poderia
         // ocupar o adaptador bem no comeco do giro
         if (silent || session.attemptId != null || okStreak < timing.dtcAfterOkCycles || !stableRunning(session.elapsedMs())) return false
+        dtcQuery(job)
+        return true
+    }
+
+    private fun dtcQuery(job: DtcJob) {
         val mode = job.modes.removeFirst()
-        val reads = try { Obd.dtcRead(elm, mode, timing.dtcTimeoutMs) } catch (e: java.io.IOException) { throw TransportLost(e.message ?: "Bluetooth") }
+        val reads = try {
+            if (mode !in Obd.FAULT_MODULES) Obd.dtcRead(elm, mode, timing.dtcTimeoutMs)
+            else Obd.moduleDtcRead(elm, mode, minOf(timing.dtcTimeoutMs, 600)).also {
+                // volta ja para a injecao: o usuario pode girar de novo
+                if (caps.dids.isNotEmpty()) Obd.selectRenault(elm) else Obd.resetHeaders(elm)
+            }
+        } catch (e: java.io.IOException) { throw TransportLost(e.message ?: "Bluetooth") }
         session.dtcRows(job.label, reads)
         job.reads.addAll(reads)
-        if (job.modes.isEmpty()) { dtcJobs.removeFirst(); session.event("DTC_SNAPSHOT", session.dtcSummary(job.label, job.reads)) }
-        return true
+        if (job.modes.isEmpty()) {
+            dtcJobs.remove(job)
+            session.event("DTC_SNAPSHOT", session.dtcSummary(job.label, job.reads))
+            if (job.urgent) spinFaults(job)
+        }
     }
 
     /** Mede a leitura rapida uma vez por conexao, so com o motor estavel e fora de tentativa (nunca num giro). */
@@ -693,12 +782,13 @@ class CrankCapture(
                 lastOkRpmMs?.let { maxGap = maxOf(maxGap ?: 0, now - it) }
                 lastOkRpmMs = now
             } else okStreak = 0
-            lastRpm = v
+            spinWatch.rpm(now, v)
             if (a != null || b) rpm.add(RpmPoint(now, a, r.status, v, b))
             cover(a, "010C", r.status == QueryStatus.OK && !b)
             stableSince = if (r.status == QueryStatus.OK && v != null && v >= 500.0) (stableSince ?: now) else null
             line.append("rpm ${v?.let(Obd::fmt) ?: r.status.name}")
             watchEcu(r.status, a, b)
+            trackSpin()
             if (identityPending && !silent && r.status == QueryStatus.OK && session.attemptId == null &&
                 (lastIdentityCheckMs?.let { now - it >= 2000 } ?: true)) confirmIdentity(now)
             // tentativa encerrada: foto das falhas depois que a ECU estiver respondendo
@@ -715,10 +805,11 @@ class CrankCapture(
                 val reads = if (useFull) CrankProfile.READS_PER_ROW else 1
                 for (i in 0 until reads) {
                     // marcaram um giro (ou PARAR) no meio da linha: volta ja para a RPM e os sinais da partida
-                    if (i > 0 && (!isRunning() || session.attemptId != cur || cranking())) break
+                    if (i > 0 && (!isRunning() || session.attemptId != cur || (useFull && spinWatch.active))) break
                     // metade dos pedidos vai para sinais ainda nao lidos, para a tabela encher logo no comeco
                     val fresh = if (useFull && i % 2 == 1) readNext(channels, cells, line) { state.getValue(it.key).reads == 0 } else null
                     boundary = (fresh ?: readNext(channels, cells, line) ?: break) || boundary
+                    trackSpin()
                 }
             }
         } finally {
@@ -825,6 +916,7 @@ class CrankCapture(
                     }
                 }
             }
+            spinWatch.interrupt(session.elapsedMs())?.let(::spinEnded)
             if (dtcSnapshots && transportOk && !silent) {
                 // o que ficou na fila (ex.: tentativa no fim) e a foto final, de uma vez
                 runCatching {
@@ -835,6 +927,7 @@ class CrankCapture(
                             session.event("DTC_SNAPSHOT", "inicio: não lida (ECU sem resposta estável); vale a foto do fim")
                             continue
                         }
+                        if (j.urgent) { while (j.modes.isNotEmpty()) dtcQuery(j); continue }
                         while (j.modes.isNotEmpty()) j.reads.addAll(Obd.dtcRead(elm, j.modes.removeFirst(), timing.dtcTimeoutMs).also { session.dtcRows(j.label, it) })
                         dtcJobs.removeFirst()
                         session.event("DTC_SNAPSHOT", session.dtcSummary(j.label, j.reads))
@@ -857,11 +950,16 @@ class CrankCapture(
         return report
     }
 
+    private companion object {
+        /** Depois de um giro que nao pegou, nesta ordem: o que pode sumir ao desligar a chave primeiro. So leitura. */
+        val FAILED_SPIN_MODES = listOf("07", "03", "UCH", "INJ", "0101", "0202")
+    }
+
     private fun report(cycles: Int, endReason: String, complete: Boolean, segmented: Boolean) = CrankReport(
         cycles, session.elapsedMs(), endReason, complete, rpm, volts, ecuVolts, sync, loss,
         session.attemptWindows(), silences, reconnects, state.mapValues { it.value.reads },
         rpmTotal = rpmTotal, rpmOk = rpmOk, rpmMaxGapMs = maxGap, voltsMin = voltsMin, ecuVoltsMin = ecuVoltsMin,
-        attemptCoverage = coverage, segmented = segmented,
+        attemptCoverage = coverage, segmented = segmented, spins = spinLines.toList(),
     )
 }
 
@@ -893,9 +991,13 @@ object CrankAnalysis {
 
         if (r.attempts.isEmpty()) {
             out.add("Nenhuma tentativa de partida foi marcada (botão \"Marcar giro\"). " +
-                "Sem essa marcação o app não tira conclusão sobre rotação; os dados ficam só como registro.")
+                if (r.spins.isEmpty()) "Sem essa marcação o app não tira conclusão sobre rotação; os dados ficam só como registro."
+                else "Os giros abaixo foram reconhecidos sozinhos, pelo sincronismo.")
         }
         for (a in r.attempts) out.addAll(attempt(a, r))
+
+        if (r.spins.isNotEmpty()) out.add("Giros reconhecidos pela central:")
+        out.addAll(r.spins)
 
         val outside = r.silences.filter { it.attempts.isEmpty() }
         if (outside.isNotEmpty()) {

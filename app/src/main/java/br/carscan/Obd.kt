@@ -284,6 +284,36 @@ object Obd {
         return null
     }
 
+    /** Fotos de falhas de modulos Renault (so leitura, sem abrir sessao de diagnostico): rotulo -> pedido, resposta. */
+    val FAULT_MODULES = mapOf("INJ" to ("7E0" to "7E8"), "UCH" to ("745" to "765"))
+
+    /**
+     * Falhas proprias de um modulo (19/17/18), com o status de cada pedido: sem resposta nunca vira "nenhuma falha".
+     * Muda o cabecalho; quem chama restaura. Lanca IOException se o Bluetooth cair.
+     */
+    fun moduleDtcRead(elm: Elm327, label: String, timeoutMs: Long = 600): List<DtcRead> {
+        val (tx, rx) = FAULT_MODULES.getValue(label)
+        val a = elm.send("ATSH$tx"); val b = elm.send("ATCRA$rx")
+        if (a.none { it.uppercase() == "OK" } || b.none { it.uppercase() == "OK" })
+            return listOf(DtcRead(label, rx, QueryStatus.ADAPTER_ERROR, emptyList(), (a + b).joinToString(" "), "cabeçalho $tx não confirmado"))
+        val out = mutableListOf<DtcRead>()
+        for ((req, pos) in listOf("1902FF" to 0x59, "17FF00" to 0x57, "1800FF00" to 0x58, "1902AF" to 0x59)) {
+            val q = elm.request(req, timeoutMs, rx)
+            if (q.status == QueryStatus.TRANSPORT_ERROR) throw java.io.IOException(q.error ?: "Bluetooth")
+            val d = q.responses[rx].orEmpty()
+            val head = if (pos == 0x59) 3 else 2
+            val size = if (pos == 0x59) 4 else 3
+            if (q.ok && d.size >= head && d[0] == pos && (d.size - head) % size == 0) {
+                val codes = d.drop(head).chunked(size).map { c ->
+                    dtcToStr(c[0], c[1]) + (if (size == 4) "-%02X (st %02X)".format(c[2], c[3]) else " (st %02X)".format(c[2])) }
+                return out + DtcRead("$label $req", rx, QueryStatus.OK, codes, q.raw, null)
+            }
+            out.add(DtcRead("$label $req", rx, if (q.ok) QueryStatus.PARSE_ERROR else q.status, emptyList(), q.raw, q.error))
+            if (out.size == 2 && out.all { it.status == QueryStatus.NO_DATA }) break  // modulo mudo: nao gasta o tempo da falha
+        }
+        return out
+    }
+
     /** Le um DID Renault (servico 22) na injecao. Precisa de ATSH7E0/ATCRA7E8 antes. */
     fun readRenault(elm: Elm327, did: String): List<Pair<RSig, Double>>? {
         val r = queryRenault(elm, did)

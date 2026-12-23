@@ -36,7 +36,7 @@ import sys
 import threading
 import time
 
-from carscan import adapter_check, crank, discovery, fast_read, obd
+from carscan import adapter_check, crank, discovery, fast_read, obd, spin
 from carscan.auto import AutoRecorder, AutoSettings
 from carscan.elm import Elm327, QueryStatus, SerialTransport, TransportError
 from carscan.obd import PIDS, RENAULT_BY_DID, fmt
@@ -119,6 +119,10 @@ def store_of(args):
 
 def cache_of(args):
     return discovery.DiscoveryCache(os.path.join(os.path.dirname(os.path.abspath(args.pasta)), "capacidades.properties"))
+
+
+def good_start_of(args):
+    return spin.GoodStart(os.path.join(os.path.dirname(os.path.abspath(args.pasta)), "partida_boa.properties"))
 
 
 def recover(store):
@@ -388,7 +392,8 @@ def cmd_crank(elm, args, version):
     AttemptKeys(lambda: s).start()
     conn = Connector(args, elm)
     with Stop() as stop:
-        report = crank.CrankCapture(elm, s, c, reconnect=conn, dtc_snapshots=True).run(stop.running, print)
+        report = crank.CrankCapture(elm, s, c, reconnect=conn, dtc_snapshots=True, good_start=good_start_of(args),
+                                    on_spin=lambda sp, l: print("\n" + "\n".join(l) + "\n")).run(stop.running, print)
     print("")
     for line in report.summary():
         print(line)
@@ -450,7 +455,7 @@ def cmd_renault(elm, args, version):
             " ".join(f"{k}={v}" for k, v in c.failed.items()))
     keys = AttemptKeys(lambda: s).start()
     conn = Connector(args, elm)
-    cap = crank.CrankCapture(elm, s, c, reconnect=conn, dtc_snapshots=True, complete=True)
+    cap = crank.CrankCapture(elm, s, c, reconnect=conn, dtc_snapshots=True, complete=True, good_start=good_start_of(args))
     shown = [0.0]
 
     def screen(_line):
@@ -465,7 +470,7 @@ def cmd_renault(elm, args, version):
             hint = f">>> Tentativa {keys.pending[-1][2]}: o motor pegou? p = pegou, n = não pegou, i = inconclusivo (Enter)"
         else:
             hint = "Vai dar partida? Enter ao girar a chave."
-        print("\033[2J\033[H" + f"RENAULT - LEITURA COMPLETA (gravando; Ctrl+C termina)\n{hint}\n\n{cap.table()}\n\n"
+        print("\033[2J\033[H" + f"RENAULT - LEITURA COMPLETA (gravando; Ctrl+C termina)\n{hint}\n" + "".join(t + "\n" for t in cap.last_spin) + f"\n{cap.table()}\n\n"
               "Dados: OBDb (CC BY-SA 4.0)")
 
     with Stop() as stop:
@@ -610,7 +615,7 @@ def cmd_auto(args):
                            meta=lambda: {"adapter": conn.version, "port": args.port,
                                          "device": platform.node(), "programa": "desktop"},
                            on_report=lambda s, r: print("\n".join(r.summary()) + f"\nGravado em {s.dir}\n"),
-                           on_cycle=print if args.verbose else (lambda t: None))
+                           on_cycle=print if args.verbose else (lambda t: None), good_start=good_start_of(args))
         AttemptKeys(lambda: rec.current, rec).start()
         try:
             rec.run_loop()
