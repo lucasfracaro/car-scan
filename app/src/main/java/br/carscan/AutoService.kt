@@ -128,6 +128,7 @@ class AutoService : Service() {
             meta = { mapOf("device" to "${Build.MANUFACTURER} ${Build.MODEL}", "android" to Build.VERSION.RELEASE, "modo" to "automatico") },
             onReport = { s, _ -> update("Última gravação: ${s.id}") },
             awake = ::awake,
+            goodStart = GoodStart(File(filesDir, GOOD_START)),
         )
         recorder = rec
         wake = (getSystemService(POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "carscan:auto")
@@ -241,6 +242,8 @@ class AutoService : Service() {
     }
 
     companion object {
+        /** Ultima partida boa (compartilhada com a tela). */
+        const val GOOD_START = "partida_boa.properties"
         const val ACTION_STOP = "br.carscan.STOP"
         const val ACTION_MARK = "br.carscan.MARK"
         const val ACTION_OUTCOME = "br.carscan.OUTCOME"

@@ -144,6 +144,17 @@ class SerialTransport:
             pass
 
 
+@dataclass
+class ReadSpeed:
+    """Atalhos que se mostraram validos e mais rapidos nesta conexao (ver fast_read.measure). Tudo desligado = um
+    sinal por pedido, esperando o prazo do adaptador, que funciona em qualquer ELM327."""
+    count_hint: bool = False   # numero de respostas esperadas no fim do pedido ("010C1")
+    multi_did: bool = False    # ate 3 DIDs no mesmo pedido do servico 22
+    multi_hint: bool = False   # numero de quadros esperados tambem no pedido de varios DIDs
+    measured: bool = False
+    note: str = ""
+
+
 class Elm327:
     """Mesma logica do Elm327.kt: um comando em voo, ressincronizacao apos timeout, quadros validados."""
 
@@ -156,6 +167,9 @@ class Elm327:
         self.is_can = False
         self.init_issues = []
         self.ecu_responded = False
+        self.speed = ReadSpeed()
+        self._ecu_header = False     # cabecalho apontado so para a injecao: so entao "1 resposta" e a resposta certa
+        self._plain_only = set()     # pedidos em que o numero de respostas nao funcionou nesta conexao
         self._needs_resync = False
         self._failed_resyncs = 0
         self.id_text = None          # texto do ATI: marca inequivoca de fronteira na ressincronizacao
@@ -266,15 +280,36 @@ class Elm327:
         orph = " ".join(orphan.replace(">", " ").split())
         if self.verbose:
             print(f"  >> {cmd}  << {lines}{'' if prompt else ' [sem prompt]'}{f' [descartado: {orph}]' if orph else ''}")
+        if cmd == "ATZ":
+            self._ecu_header = False
+        if cmd.startswith("ATSH"):
+            self._ecu_header = cmd == "ATSH7E0" and any(l.upper() == "OK" for l in lines)
         return Exchange(cmd, lines, prompt, start, finished, orph)
 
     def send(self, cmd, timeout_ms=5000):
         return self.exchange(cmd, timeout_ms).lines
 
-    def request(self, cmd, timeout_ms=5000, expected_rx=None):
-        """Pedido de diagnostico com resultado estruturado. Nunca lanca excecao de transporte."""
+    def request(self, cmd, timeout_ms=5000, expected_rx=None, frames=None, retry_plain=True):
+        """Pedido de diagnostico com resultado estruturado. Nunca lanca excecao de transporte.
+        frames = quadros esperados: vai como ultimo digito do pedido e o adaptador devolve assim que eles chegam, sem
+        esperar o prazo por mais respostas. So vale com o cabecalho apontado para a injecao. Resposta cortada, recusada
+        pelo adaptador ou "pendente" repete o pedido comum (retry_plain)."""
+        if frames is None or not 1 <= frames <= 15 or not self._ecu_header or cmd in self._plain_only:
+            return self._request_once(cmd, cmd, timeout_ms, expected_rx)
+        fast = self._request_once(cmd, f"{cmd}{frames:X}", timeout_ms, expected_rx)
+        suspect = fast.status in (QueryStatus.PARSE_ERROR, QueryStatus.UNEXPECTED_RESPONSE, QueryStatus.ADAPTER_ERROR) or (
+            fast.status == QueryStatus.NEGATIVE_RESPONSE and any(len(v) >= 3 and v[2] == 0x78 for v in fast.responses.values()))
+        if not suspect or not retry_plain:
+            return fast
+        plain = self._request_once(cmd, cmd, timeout_ms, expected_rx)
+        if plain.ok:
+            self._plain_only.add(cmd)
+        return plain
+
+    def _request_once(self, cmd, wire, timeout_ms, expected_rx):
+        """cmd = pedido logico (registrado na gravacao); wire = texto enviado ao adaptador."""
         try:
-            ex = self.exchange(cmd, timeout_ms)
+            ex = self.exchange(wire, timeout_ms)
         except (TransportError, OSError) as e:
             return QueryResult(cmd, QueryStatus.TRANSPORT_ERROR, error=str(e) or type(e).__name__)
         responses, issues = self.parse_detailed(ex.lines)

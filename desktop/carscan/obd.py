@@ -205,7 +205,7 @@ def supported_pids(elm, mode=1, timeout_ms=5000, deadline=None, clock=None):
 
 def query_pid(elm, pid, mode=1, timeout_ms=5000, expected_rx=None):
     """Le um PID devolvendo tambem o motivo quando nao ha valor (NO DATA, timeout, NRC...)."""
-    q = elm.request(_cmd(mode, pid), timeout_ms, expected_rx)
+    q = elm.request(_cmd(mode, pid), timeout_ms, expected_rx, frames=1 if mode == 1 and elm.speed.count_hint else None)
     if not q.ok:
         return PidResult(q)
     resp = {k: v for k, v in q.responses.items() if expected_rx is None or k == expected_rx}
@@ -294,6 +294,36 @@ def dtc_read(elm, mode, timeout_ms=1500):
     return out
 
 
+# falhas proprias de modulos Renault (so leitura, sem abrir sessao de diagnostico): rotulo -> pedido, resposta
+FAULT_MODULES = {"INJ": ("7E0", "7E8"), "UCH": ("745", "765")}
+
+
+def module_dtc_read(elm, label, timeout_ms=600):
+    """Falhas de um modulo (19/17/18), com o status de cada pedido: sem resposta nunca vira "nenhuma falha".
+    Muda o cabecalho; quem chama restaura."""
+    tx, rx = FAULT_MODULES[label]
+    a, b = elm.send("ATSH" + tx), elm.send("ATCRA" + rx)
+    if not (any(l.upper() == "OK" for l in a) and any(l.upper() == "OK" for l in b)):
+        return [DtcRead(label, rx, QueryStatus.ADAPTER_ERROR, [], " ".join(a + b), f"cabeçalho {tx} não confirmado")]
+    out = []
+    for req, pos in (("1902FF", 0x59), ("17FF00", 0x57), ("1800FF00", 0x58), ("1902AF", 0x59)):
+        q = elm.request(req, timeout_ms, rx)
+        if q.status == QueryStatus.TRANSPORT_ERROR:
+            raise TransportError(q.error or "porta")
+        d = q.responses.get(rx, [])
+        head, size = (3, 4) if pos == 0x59 else (2, 3)
+        if q.ok and len(d) >= head and d[0] == pos and (len(d) - head) % size == 0:
+            codes = []
+            for i in range(head, len(d), size):
+                extra = f"-{d[i + 2]:02X} (st {d[i + 3]:02X})" if size == 4 else f" (st {d[i + 2]:02X})"
+                codes.append(dtc_to_str(d[i], d[i + 1]) + extra)
+            return out + [DtcRead(f"{label} {req}", rx, QueryStatus.OK, codes, q.raw)]
+        out.append(DtcRead(f"{label} {req}", rx, QueryStatus.PARSE_ERROR if q.ok else q.status, [], q.raw, q.error))
+        if len(out) == 2 and all(r.status == QueryStatus.NO_DATA for r in out):
+            break  # modulo mudo: nao gasta o tempo da falha
+    return out
+
+
 def dtc_snapshot(elm, timeout_ms=1500):
     """Foto das falhas OBD (somente leitura: 03, 07, 0A, 0101 e 0202). Nunca usa o modo 04."""
     out = []
@@ -338,18 +368,50 @@ def read_vin(elm, timeout_ms=5000):
 def query_renault(elm, did, timeout_ms=1500):
     """Le um DID Renault (servico 22) na injecao. Precisa de select_renault antes."""
     did = did.upper()
-    q = elm.request("22" + did, timeout_ms, RENAULT_RX)
+    q = elm.request("22" + did, timeout_ms, RENAULT_RX, frames=1 if elm.speed.count_hint else None)
     if not q.ok:
         return DidResult(did, q)
     d = q.responses.get(RENAULT_RX, [])
     if len(d) < 4 or d[0] != 0x62 or f"{d[1]:02X}{d[2]:02X}" != did:
         return DidResult(did, q.with_status(QueryStatus.UNEXPECTED_RESPONSE, q.raw))
+    return DidResult(did, q, _decode_did(did, d[3:]))
+
+
+def _decode_did(did, payload):
     values = {}
     for sig in RENAULT_BY_DID.get(did, []):
-        v = sig.decode(d[3:])
+        v = sig.decode(payload)
         if v is not None:
             values[sig] = v
-    return DidResult(did, q, values)
+    return values
+
+
+def did_length(r):
+    """Bytes de dados que a central mandou para o DID (sem o eco 62 DID DID)."""
+    return len(r.query.responses.get(RENAULT_RX, [])) - 3
+
+
+def query_renault_multi(elm, dids, lengths, timeout_ms=1500, hint=None, retry_plain=True):
+    """Le varios DIDs num pedido so. lengths = tamanho de cada um, aprendido na leitura individual. So aceita a resposta
+    com todos os DIDs, na ordem pedida e com o tamanho exato; senao devolve None e quem chamou le um por um."""
+    if hint is None:
+        hint = elm.speed.multi_hint
+    total = 1 + sum(2 + lengths[d] for d in dids)
+    frames = 1 if total <= 7 else 1 + total // 7
+    q = elm.request("22" + "".join(dids), timeout_ms, RENAULT_RX, frames if hint else None, retry_plain)
+    if q.status == QueryStatus.TRANSPORT_ERROR:
+        return [DidResult(d, q) for d in dids]
+    d = q.responses.get(RENAULT_RX, [])
+    if not q.ok or len(d) != total or d[0] != 0x62:
+        return None
+    out, i = [], 1
+    for did in dids:
+        if f"{d[i]:02X}{d[i + 1]:02X}" != did.upper():
+            return None
+        end = i + 2 + lengths[did]
+        out.append(DidResult(did, q, _decode_did(did, d[i + 2:end])))
+        i = end
+    return out
 
 
 def select_renault(elm):

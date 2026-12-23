@@ -3,6 +3,7 @@
 car_scan - leitor OBD2 para adaptadores ELM327 (Bluetooth, USB ou Wi-Fi). Mesma logica do app Android.
 
 Exemplos:
+  python obd_scan.py --port COM5                   # leitura padrao (renault): todos os sinais, gravando; Enter marca o giro
   python obd_scan.py --port COM5 info              # tensao, protocolo, VIN, status da luz de injecao
   python obd_scan.py --port COM5 dtc               # codigos de falha (gravados, pendentes, permanentes)
   python obd_scan.py --port COM5 freeze            # "foto" dos sensores no momento da falha
@@ -12,7 +13,7 @@ Exemplos:
   python obd_scan.py --port COM5 varredura         # descobre todos os sinais (para o modo automatico)
   python obd_scan.py --port COM5 auto --dias 7     # grava sozinho toda vez que o carro for ligado
   python obd_scan.py --port COM5 testar-adaptador  # sinais de clone e se o adaptador faz o que o programa precisa
-  python obd_scan.py --port COM5 renault           # sinais Renault Duster (sincronismo, bomba, etc.)
+  python obd_scan.py --port COM5 renault --once    # le os sinais Renault uma vez e sai, sem gravar
   python obd_scan.py --port COM5 modules           # procura outros modulos (ABS, airbag, cambio...)
   python obd_scan.py --port COM5 raw               # comandos livres (AT, modo 21/22...)
   python obd_scan.py sessoes                       # lista as gravacoes guardadas
@@ -26,6 +27,7 @@ Somente leitura no carro: nenhum teste de atuador, escrita ou apagamento automat
 (o comando 'clear' existe, mas so roda depois de voce digitar APAGAR).
 """
 import argparse
+import dataclasses
 import os
 import platform
 import shutil
@@ -34,12 +36,13 @@ import sys
 import threading
 import time
 
-from carscan import adapter_check, crank, discovery, obd
+from carscan import adapter_check, crank, discovery, fast_read, obd, spin
 from carscan.auto import AutoRecorder, AutoSettings
 from carscan.elm import Elm327, QueryStatus, SerialTransport, TransportError
 from carscan.obd import PIDS, RENAULT_BY_DID, fmt
 from carscan.session import Cell, Column, Outcome, SessionStore
 
+SCREEN_S = 0.5  # intervalo minimo entre atualizacoes da tabela na tela (a gravacao nao espera por ela)
 DEFAULT_HOME = os.path.join(os.path.expanduser("~"), "CarScan")
 
 
@@ -116,6 +119,10 @@ def store_of(args):
 
 def cache_of(args):
     return discovery.DiscoveryCache(os.path.join(os.path.dirname(os.path.abspath(args.pasta)), "capacidades.properties"))
+
+
+def good_start_of(args):
+    return spin.GoodStart(os.path.join(os.path.dirname(os.path.abspath(args.pasta)), "partida_boa.properties"))
 
 
 def recover(store):
@@ -279,6 +286,10 @@ def cmd_live(elm, args, version):
     cols = [Column("tensao_adaptador", "Tensão adaptador ATRV", "V")] + [
         Column(f"pid_01{p:02X}", PIDS.get(p, ("Sistema combustivel" if p == 0x03 else f"01{p:02X}",))[0],
                PIDS[p][1] if p in PIDS else "") for p in pids]
+    if elm.is_can11:
+        if not elm.speed.measured:
+            print(fast_read.measure(elm).note)
+        obd.select_renault(elm)
     print(f"Lendo {len(pids)} sensores. Ctrl+C para parar.")
 
     def body(s, stop):
@@ -355,6 +366,11 @@ def cmd_check_adapter(elm, args, version):
 def cmd_crank(elm, args, version):
     c = cache_of(args).get(elm.protocol, ecu=elm.ecu_signature)
     if c is None:
+        # sem a preparacao, a varredura completa do modo Renault ja tem os sinais da partida
+        c = cache_of(args).get(elm.protocol, discovery.SLOT_FULL, elm.ecu_signature)
+        if c is not None:
+            c = dataclasses.replace(c, dids=[d for d in c.dids if d in discovery.CRANK_DIDS])
+    if c is None:
         print("Sem preparação salva: gravando só rotação e tensão, para não perder o início da partida.\n"
               "Rode 'preparar' com o carro funcionando para incluir os outros sinais.")
         c = discovery.Capabilities.minimal(elm.protocol)
@@ -376,7 +392,8 @@ def cmd_crank(elm, args, version):
     AttemptKeys(lambda: s).start()
     conn = Connector(args, elm)
     with Stop() as stop:
-        report = crank.CrankCapture(elm, s, c, reconnect=conn, dtc_snapshots=True).run(stop.running, print)
+        report = crank.CrankCapture(elm, s, c, reconnect=conn, dtc_snapshots=True, good_start=good_start_of(args),
+                                    on_spin=lambda sp, l: print("\n" + "\n".join(l) + "\n")).run(stop.running, print)
     print("")
     for line in report.summary():
         print(line)
@@ -385,62 +402,87 @@ def cmd_crank(elm, args, version):
         conn.elm.close()
 
 
+def full_caps(elm, args):
+    """Sinais da varredura completa guardada; na primeira vez, varre agora (uns 15 s) e guarda. None se Ctrl+C."""
+    cache = cache_of(args)
+    c = cache.get(elm.protocol, discovery.SLOT_FULL, elm.ecu_signature)
+    if c is not None and not c.aborted:
+        return c
+    print("Primeira vez neste carro: descobrindo todos os sinais que a central responde (só leitura, até 1 minuto)...")
+    with Stop() as stop:
+        c = discovery.run(elm, timeout_ms=400, budget_ms=90_000, read_vin=True, full=True,
+                          keep_going=lambda: not getattr(stop, "requested", False))
+        if getattr(stop, "requested", False):
+            return None
+    # sem nenhum sinal, a central pode so nao ter respondido agora: nao guarda, para tentar de novo na proxima
+    if c.dids:
+        cache.save(c, discovery.SLOT_FULL)
+    return c
+
+
 def cmd_renault(elm, args, version):
-    """Sinais especificos da injecao Renault Duster (OBDb, CC BY-SA 4.0)."""
-    if not elm.is_can11:
-        print(f"Os comandos Renault só funcionam em rede CAN 11 bits (protocolo {elm.protocol}).")
-        return
-    print("Procurando sinais Renault na injeção (7E0)...\nFonte: OBDb/Renault-Duster, CC BY-SA 4.0")
-    obd.select_renault(elm)
-    ok = []
-    for did in RENAULT_BY_DID:
-        r = obd.query_renault(elm, did)
-        if r.status == QueryStatus.TRANSPORT_ERROR:
-            raise TransportError(r.query.error or "porta")
-        if r.status == QueryStatus.OK:
-            ok.append(did)
-    print(f"{len(ok)} de {len(RENAULT_BY_DID)} comandos responderam.")
-    if not ok:
-        print("A central do seu carro não respondeu a esses comandos.")
-        obd.reset_headers(elm)
-        return
-    sigs = [sig for d in ok for sig in RENAULT_BY_DID[d]]
-    cols = [Column(crank.sig_id(sig), sig.name, sig.unit) for sig in sigs]
+    """Leitura padrao: RPM, tensoes, PIDs padrao e todos os sinais da injecao Renault Duster (OBDb, CC BY-SA 4.0) numa
+    gravacao so. O que muda rapido e lido mais vezes; Enter marca o giro."""
     if args.once:
-        for did in ok:
+        if not elm.is_can11:
+            print(f"Os comandos Renault só funcionam em rede CAN 11 bits (protocolo {elm.protocol}).")
+            return
+        obd.select_renault(elm)
+        for did, sigs in RENAULT_BY_DID.items():
             r = obd.query_renault(elm, did)
-            for sig in RENAULT_BY_DID[did]:
+            if r.status == QueryStatus.TRANSPORT_ERROR:
+                raise TransportError(r.query.error or "porta")
+            for sig in sigs if r.status == QueryStatus.OK else ():
                 x = r.values.get(sig)
                 print(f"  22{did}  {sig.name:<50} {fmt(x) if x is not None else r.status_of(sig)} {sig.unit}")
         obd.reset_headers(elm)
         return
+    store = store_of(args)
+    recover(store)
+    c = full_caps(elm, args)
+    if c is None:
+        return
+    if not c.dids:
+        print("A injeção não respondeu aos sinais Renault; gravando os sensores padrão.")
+    if not elm.speed.measured:
+        print(fast_read.measure(elm).note)
+    if elm.is_can11 and not obd.select_renault(elm):
+        print("Aviso: o adaptador não confirmou o cabeçalho 7E0.")
+    m = meta(elm, args, version)
+    m.update(capacidades=c.saved_at, ecu=elm.ecu_signature)
+    s = store.start("renault", crank.columns(c, True), m)
+    s.event("PROFILE", f"Renault (leitura completa); DIDs {' '.join(c.dids)}; sem resposta: " +
+            " ".join(f"{k}={v}" for k, v in c.failed.items()))
+    keys = AttemptKeys(lambda: s).start()
+    conn = Connector(args, elm)
+    cap = crank.CrankCapture(elm, s, c, reconnect=conn, dtc_snapshots=True, complete=True, good_start=good_start_of(args))
+    shown = [0.0]
 
-    def body(s, stop):
-        while stop.running():
-            t0 = time.time()
-            wall, ms = s.wall_ms(), s.elapsed_ms()
-            cells, lines = {}, []
-            try:
-                for did in ok:
-                    if not stop.running():
-                        break
-                    r = obd.query_renault(elm, did)
-                    for sig in RENAULT_BY_DID[did]:
-                        x = r.values.get(sig)
-                        st = r.status_of(sig)
-                        s.sample(crank.sig_id(sig), sig.unit, st, x, r.query)
-                        cells[crank.sig_id(sig)] = Cell(x, st)
-                        lines.append(f"{sig.name:<50} {fmt(x) if x is not None else st} {sig.unit}")
-                    if r.status == QueryStatus.TRANSPORT_ERROR:
-                        raise TransportError(r.query.error or "porta")
-            finally:
-                s.row(cells, wall, ms)
-            print("\033[2J\033[H" + f"RENAULT - INJEÇÃO ({time.time() - t0:.1f}s por ciclo, Ctrl+C para parar)\n")
-            print("\n".join(lines))
-            print("\nDados: OBDb (CC BY-SA 4.0)")
+    def screen(_line):
+        now = time.monotonic()
+        if now - shown[0] < SCREEN_S:
+            return
+        shown[0] = now
+        # a tela e redesenhada: a pergunta e a marcacao ficam no cabecalho para nao sumirem
+        if s.attempt_id:
+            hint = f">>> GIRO MARCADO ({s.attempt_id}). Enter de novo ao soltar a chave."
+        elif keys.pending:
+            hint = f">>> Tentativa {keys.pending[-1][2]}: o motor pegou? p = pegou, n = não pegou, i = inconclusivo (Enter)"
+        else:
+            hint = "Vai dar partida? Enter ao girar a chave."
+        print("\033[2J\033[H" + f"RENAULT - LEITURA COMPLETA (gravando; Ctrl+C termina)\n{hint}\n" + "".join(t + "\n" for t in cap.last_spin) + f"\n{cap.table()}\n\n"
+              "Dados: OBDb (CC BY-SA 4.0)")
 
-    record(elm, args, version, "renault", cols, body)
-    obd.reset_headers(elm)
+    with Stop() as stop:
+        report = cap.run(stop.running, screen)
+    print("")
+    for line in report.summary():
+        print(line)
+    print(f"\nGravado em {s.dir}")
+    if conn.elm is not None and conn.elm is not elm:
+        conn.elm.close()
+    elif cap.elm is elm and report.complete:
+        obd.reset_headers(elm)
 
 
 RENAULT_MODULES = {
@@ -573,7 +615,7 @@ def cmd_auto(args):
                            meta=lambda: {"adapter": conn.version, "port": args.port,
                                          "device": platform.node(), "programa": "desktop"},
                            on_report=lambda s, r: print("\n".join(r.summary()) + f"\nGravado em {s.dir}\n"),
-                           on_cycle=print if args.verbose else (lambda t: None))
+                           on_cycle=print if args.verbose else (lambda t: None), good_start=good_start_of(args))
         AttemptKeys(lambda: rec.current, rec).start()
         try:
             rec.run_loop()
@@ -588,14 +630,15 @@ def main(argv=None):
     ap.add_argument("--baud", type=int, default=38400)
     ap.add_argument("--pasta", default=os.path.join(DEFAULT_HOME, "sessoes"), help="onde guardar as gravações")
     ap.add_argument("-v", "--verbose", action="store_true", help="mostra os comandos trocados com o ELM327")
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    ap.set_defaults(once=False)
+    sub = ap.add_subparsers(dest="cmd", help="sem comando = renault, a leitura completa")
     sub.add_parser("info")
     sub.add_parser("dtc")
     sub.add_parser("freeze")
     lv = sub.add_parser("live")
     lv.add_argument("--pids", help="lista de PIDs em hexa, ex.: 0C,0D,05,42,14")
     lv.add_argument("--csv", help="copia a tabela (dados.csv) para este arquivo no fim")
-    lv.add_argument("--interval", type=float, default=0.5)
+    lv.add_argument("--interval", type=float, default=0, help="segundos minimos por ciclo (0 = o mais rapido possivel)")
     md = sub.add_parser("modules")
     md.add_argument("--full", action="store_true", help="varre todos os enderecos 700-7F7")
     sub.add_parser("partida", help="grava a partida (Enter marca o giro)")
@@ -605,12 +648,13 @@ def main(argv=None):
     au = sub.add_parser("auto", help="grava sozinho sempre que o carro for ligado")
     au.add_argument("--dias", type=int, default=7, choices=(3, 7, 15, 30), help="apaga gravações mais velhas que isso")
     au.add_argument("--mb", type=int, default=500, choices=(200, 500, 1000, 2000), help="espaço máximo das gravações")
-    rn = sub.add_parser("renault", help="sinais especificos da injecao Renault Duster (OBDb)")
+    rn = sub.add_parser("renault", help="leitura padrao: todos os sinais da injecao Renault Duster (OBDb) e os sensores comuns")
     rn.add_argument("--once", action="store_true", help="le uma vez e sai, sem gravar")
     sub.add_parser("raw")
     sub.add_parser("clear")
     sub.add_parser("sessoes", help="lista as gravações guardadas")
     args = ap.parse_args(argv)
+    args.cmd = args.cmd or "renault"
 
     if args.cmd == "sessoes":
         return cmd_sessions(args)

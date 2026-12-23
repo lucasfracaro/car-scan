@@ -9,18 +9,19 @@ Baixe o APK na aba **Releases** deste repositório (gerado automaticamente pelo 
 e instale no celular (permita "instalar apps de fontes desconhecidas").
 
 1. Pareie o ELM327 nas configurações de Bluetooth do Android (senha 1234 ou 0000).
-2. Ligue a chave do carro e toque em **Conectar**.
+2. Ligue a chave do carro e toque em **Conectar**. A leitura **Renault** (completa) começa sozinha e já grava.
+   Os outros botões encerram essa leitura e assumem o lugar dela (menos com um giro marcado).
 
 | Botão | O que faz |
 |---|---|
+| Renault | **Leitura padrão**: rotação, tensões, sensores comuns e todos os sinais da injeção do Duster (serviço 22) numa gravação só |
 | Info | Tensão da bateria, protocolo, chassi, luz de injeção, sensores suportados |
 | Falhas | Códigos gravados, pendentes e permanentes da injeção |
 | Freeze frame | Valores dos sensores no momento em que a falha foi gravada |
 | Ao vivo | Todos os sensores padrão em tempo real, com gravação em CSV |
 | Preparar partida | Com o carro funcionando: descobre quais sinais a central responde e guarda, para a Partida começar sem esperar |
 | Partida | Modo partida/vigia: RPM em todo ciclo e os demais sinais intercalados por prioridade. Pode ficar ligado enquanto desliga e religa o carro |
-| Marcar giro | No modo Partida: toque ao girar a chave e de novo ao soltar (o app pergunta se pegou). Só dentro dessa marcação o app comenta a rotação |
-| Renault | Sinais específicos da injeção do Duster (serviço 22) |
+| Marcar giro | Nos modos Renault e Partida: toque ao girar a chave e de novo ao soltar (o app pergunta se pegou). Só dentro dessa marcação o app comenta a rotação |
 | Módulos | Procura ABS, airbag, UCH/imobilizador, painel etc. e lê as falhas de cada um |
 | Salvar CSV | Lista as gravações guardadas no app e exporta a escolhida (ou todas as não exportadas) para Downloads/CarScan |
 | Varredura completa | Com o carro funcionando: testa todos os sinais do catálogo (até ~1 min). A gravação automática usa essa lista |
@@ -45,6 +46,39 @@ uma gravação interrompida é recuperada (marcada como incompleta) na próxima 
 Formato: separador vírgula, decimal com ponto, texto entre aspas quando necessário (independe do idioma do celular).
 Célula vazia nunca significa zero: o status ao lado diz o motivo (`NO_DATA`, `TIMEOUT`, `NEGATIVE_RESPONSE`
 com o código NRC, `BUS_ERROR`, `ADAPTER_ERROR`, `TRANSPORT_ERROR`, `PARSE_ERROR`, `UNEXPECTED_RESPONSE`, `NOT_SAMPLED`).
+
+### Modo Renault (leitura padrão)
+
+- Na primeira vez no carro, descobre quais sinais a central responde (até 1 min) e guarda a lista, que também serve
+  para a Partida e para a gravação automática. Depois começa a gravar direto.
+- A rotação é lida em toda linha. Os outros sinais têm prioridade pelo quanto mudam: sincronismo, bomba e estado do
+  motor a cada ~0,5 s; tensões ~1 s; torque, pressão, sonda e pedal ~1,5 s; contadores e valores programados ~60 s.
+  São alvos: com um adaptador lento, todos esticam na mesma proporção.
+- Em `dados.csv`, sinal não lido naquela linha fica vazio com status `NOT_SAMPLED`. A tela mostra sempre o último valor
+  de cada um, com a idade quando passa de 5 s.
+- Tolera desligar a chave e queda do Bluetooth, como o modo Partida.
+
+### Quando o motor gira e não pega
+
+Vale nos modos Renault, Partida e Automático, com ou sem marcação:
+
+- **Foco no giro**: o app reconhece o giro pelo sincronismo (`2016`) com rotação abaixo de 500 e passa a ler só rotação,
+  tensão, sincronismo e bomba. A rotação sozinha não serve: com o motor parado a central repete a última que leu.
+- **Falhas na hora**: se não pegou, lê logo os códigos da injeção e da UCH (imobilizador), só leitura, antes de você
+  desligar a chave. Espere alguns segundos com a chave ligada. Vai para `falhas.csv` (`falha_G1`); módulo que não responde
+  aparece como "sem resposta", nunca como "nenhuma falha".
+- **Comparação**: cada partida que pega vira a referência. A que falha mostra o que mudou e o próximo teste para o
+  mecânico (tela, `resumo.txt` e evento `SPIN_RESULT`). Não é diagnóstico.
+- **Sinais a confirmar**: imobilizador (`202D`), partida (`2048`), tempo de injeção (`2804`), bomba (`2862`, `2882`, `2885`,
+  `2887`), pós-ignição (`FDE5`) e alimentação 3 (`2023`) vêm de bases de outros Renault/Dacia. Só aparecem se a central
+  responder. Não há sinal público conhecido para o relé principal nem para o comando de cada injetor.
+
+### Leitura rápida
+
+Ao começar, o app mede dois atalhos e só usa os que responderem certo e mais rápido neste carro: dizer ao ELM327
+quantas respostas esperar (`010C1` em vez de aguardar o prazo) e pedir 3 sinais Renault de uma vez. Adaptador ou
+central que não aceita continua no modo comum, sem perder leituras. O resultado aparece na tela e em `eventos.csv`
+(`READ_SPEED`), com os milissegundos por sinal antes e depois.
 
 ### Modo Partida (perfil rápido)
 
@@ -101,6 +135,7 @@ mesmos status por leitura, mesma gravação em disco, mesma análise prudente da
 teste do adaptador e gravação automática. Requer Python 3.8+ e `pip install pyserial`.
 
 ```
+python desktop/obd_scan.py --port COM5                    # leitura padrão (renault): todos os sinais, gravando
 python desktop/obd_scan.py --port COM5 testar-adaptador   # clone? faz o que o programa precisa?
 python desktop/obd_scan.py --port COM5 preparar           # com o carro funcionando (uma vez)
 python desktop/obd_scan.py --port COM5 partida            # Enter ao girar a chave, Enter ao soltar
@@ -129,6 +164,7 @@ Testes: `cd desktop && python -m unittest discover -s tests -t .` (não precisam
 
 ## Créditos
 
-Os sinais Renault vêm do [OBDb/Renault-Duster](https://github.com/OBDb/Renault-Duster),
+Os sinais Renault vêm do [OBDb/Renault-Duster](https://github.com/OBDb/Renault-Duster) (os "a confirmar", de
+[OBDb/Dacia](https://github.com/OBDb/Dacia) e [OBDb/Renault](https://github.com/OBDb/Renault)),
 licença [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). A base foi montada
 principalmente com Dusters europeus; nem todos os comandos podem responder na central brasileira.

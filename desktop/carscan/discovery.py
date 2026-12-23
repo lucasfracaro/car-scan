@@ -9,7 +9,8 @@ from .elm import QueryStatus, TransportError
 from .session import iso, read_props, write_props
 
 CRANK_PIDS = (0x0C, 0x42, 0x05, 0x0F)
-CRANK_DIDS = ("2016", "2014", "2161", "2162", "2005", "200E", "2010", "281C", "2021", "2022", "2008", "FD8B")
+CRANK_DIDS = ("2016", "2014", "2161", "2162", "2005", "200E", "2010", "281C", "2021", "2022", "2008", "FD8B",
+              "202D", "2804", "2048", "2862", "2882")
 # identifica o catalogo inteiro (DIDs, posicao, escala, unidade), para invalidar caches velhos
 CATALOG = "v2-" + hashlib.sha1((",".join(CRANK_DIDS) + "|" + ";".join(
     f"{x.did},{x.bix},{x.len},{x.mul},{x.div},{x.add},{x.sign},{x.unit}" for x in obd.RENAULT_SIGNALS)).encode()).hexdigest()[:8]
@@ -33,9 +34,10 @@ class Capabilities:
         return Capabilities(protocol, {0x0C}, [], {}, None, "", CATALOG, True)
 
 
-def run(elm, timeout_ms=400, budget_ms=8000, read_vin=False, full=False, clock=time.monotonic_ns):
+def run(elm, timeout_ms=400, budget_ms=8000, read_vin=False, full=False, clock=time.monotonic_ns,
+        keep_going=lambda: True):
     """Testa PIDs e DIDs com prazo total. Cada pedido usa o menor entre timeout_ms e o que resta;
-    o que sobrar fica NAO_TESTADO. Um DID so entra se trouxer todos os bytes dos seus sinais."""
+    o que sobrar fica NAO_TESTADO (tambem quando keep_going() fica falso). Um DID so entra se trouxer todos os bytes dos seus sinais."""
     deadline = clock() + budget_ms * 1_000_000
 
     def left():
@@ -70,7 +72,7 @@ def run(elm, timeout_ms=400, budget_ms=8000, read_vin=False, full=False, clock=t
         for did in cands:
             if did in failed:
                 continue
-            if left() <= 0:
+            if left() <= 0 or not keep_going():
                 failed[did] = "NAO_TESTADO"
                 aborted = True
                 continue

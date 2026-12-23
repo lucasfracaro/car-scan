@@ -1025,6 +1025,106 @@
    "add": 0,
    "sign": false,
    "unit": "V"
+  },
+  {
+   "did": "202D",
+   "name": "Engine immobiliser (a confirmar)",
+   "bix": 0,
+   "len": 8,
+   "mul": 1,
+   "div": 1,
+   "add": 0,
+   "sign": false,
+   "unit": ""
+  },
+  {
+   "did": "2048",
+   "name": "Starting (a confirmar)",
+   "bix": 0,
+   "len": 8,
+   "mul": 1,
+   "div": 1,
+   "add": 0,
+   "sign": false,
+   "unit": ""
+  },
+  {
+   "did": "2804",
+   "name": "Injection duration (a confirmar)",
+   "bix": 0,
+   "len": 24,
+   "mul": 4,
+   "div": 1,
+   "add": 0,
+   "sign": false,
+   "unit": ""
+  },
+  {
+   "did": "2862",
+   "name": "Fuel pump priming complete (a confirmar)",
+   "bix": 0,
+   "len": 8,
+   "mul": 1,
+   "div": 1,
+   "add": 0,
+   "sign": false,
+   "unit": ""
+  },
+  {
+   "did": "2882",
+   "name": "Fuel pump relay (a confirmar)",
+   "bix": 7,
+   "len": 1,
+   "mul": 1,
+   "div": 1,
+   "add": 0,
+   "sign": false,
+   "unit": "(0/1)"
+  },
+  {
+   "did": "2885",
+   "name": "Fuel pump priming complete, flag (a confirmar)",
+   "bix": 7,
+   "len": 1,
+   "mul": 1,
+   "div": 1,
+   "add": 0,
+   "sign": false,
+   "unit": "(0/1)"
+  },
+  {
+   "did": "2887",
+   "name": "Fuel pump PWM control (a confirmar)",
+   "bix": 0,
+   "len": 16,
+   "mul": 1,
+   "div": 100,
+   "add": 0,
+   "sign": false,
+   "unit": "%"
+  },
+  {
+   "did": "FDE5",
+   "name": "+ after ignition (a confirmar)",
+   "bix": 0,
+   "len": 8,
+   "mul": 1,
+   "div": 1,
+   "add": 0,
+   "sign": false,
+   "unit": ""
+  },
+  {
+   "did": "2023",
+   "name": "Sensor feed voltage 3 (a confirmar)",
+   "bix": 0,
+   "len": 16,
+   "mul": 1,
+   "div": 1000,
+   "add": 0,
+   "sign": false,
+   "unit": "V"
   }
- ]
+ ],
+ "source_candidates": "Sinais '(a confirmar)': OBDb/Dacia e OBDb/Renault (https://github.com/OBDb), CC BY-SA 4.0; significado não confirmado na Duster 2.0"
 }

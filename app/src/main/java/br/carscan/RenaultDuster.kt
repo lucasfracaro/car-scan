@@ -124,6 +124,18 @@ object RenaultDuster {
         RSig("FD81", "Manifold pressure sensor voltage", 0, 16, 1.0, 4096.0, 0.0, false, "V"),
         RSig("FD83", "Air inlet temperature sensor voltage", 0, 16, 1.0, 4096.0, 0.0, false, "V"),
         RSig("FD8B", "Coolant temperature sensor voltage", 0, 16, 1.0, 4096.0, 0.0, false, "V"),
+
+        // Candidatos de bases de outros Renault/Dacia (OBDb/Dacia, OBDb/Renault, CC BY-SA 4.0) que usam a mesma numeracao:
+        // so entram se a central responder, e o significado nela nao foi confirmado
+        RSig("202D", "Engine immobiliser (a confirmar)", 0, 8, 1.0, 1.0, 0.0, false, ""),
+        RSig("2048", "Starting (a confirmar)", 0, 8, 1.0, 1.0, 0.0, false, ""),
+        RSig("2804", "Injection duration (a confirmar)", 0, 24, 4.0, 1.0, 0.0, false, ""),
+        RSig("2862", "Fuel pump priming complete (a confirmar)", 0, 8, 1.0, 1.0, 0.0, false, ""),
+        RSig("2882", "Fuel pump relay (a confirmar)", 7, 1, 1.0, 1.0, 0.0, false, "(0/1)"),
+        RSig("2885", "Fuel pump priming complete, flag (a confirmar)", 7, 1, 1.0, 1.0, 0.0, false, "(0/1)"),
+        RSig("2887", "Fuel pump PWM control (a confirmar)", 0, 16, 1.0, 100.0, 0.0, false, "%"),
+        RSig("FDE5", "+ after ignition (a confirmar)", 0, 8, 1.0, 1.0, 0.0, false, ""),
+        RSig("2023", "Sensor feed voltage 3 (a confirmar)", 0, 16, 1.0, 1000.0, 0.0, false, "V"),
     )
 
     val BY_DID: Map<String, List<RSig>> = SIGNALS.groupBy { it.did }
